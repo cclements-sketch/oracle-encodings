@@ -78,7 +78,7 @@ from maze.core.graft import GraftInjector, make_code
 from maze.core.tl_bridge import ZanjExporter, save_torch_ckpt, tl_to_torch
 
 PRECISIONS = ("fp32-tf32", "bf16")
-GRAFT_CODES = ("vertex", "degree", "ego", "axdeg", "axdeg1h", "edge-oe")  # edge-oe = EdgeCode through GraftInjector (for origin_end timing)  # GraftInjector codes; edge / onion-* keep their legacy injectors
+GRAFT_CODES = ("vertex", "degree", "ego", "manhattan", "axdeg", "axdeg1h", "edge-oe")  # edge-oe = EdgeCode through GraftInjector (for origin_end timing)  # GraftInjector codes; edge / onion-* keep their legacy injectors
 
 
 def _autocast(precision: str, device: torch.device):
@@ -267,7 +267,7 @@ def main(
             id_to_coord = {i: (int(m.group(1)), int(m.group(2))) for t, i in vocab.items()
                            if (m := __import__("re").match(r"^\((\d+),(\d+)\)$", t))}
             cname = "edge" if inject_code in ("edge", "edge-oe") else inject_code
-            code = make_code(cname, grid_n, start=inject_start, **({"id_to_coord": id_to_coord} if cname == "ego" else {}))
+            code = make_code(cname, grid_n, start=inject_start, **({"id_to_coord": id_to_coord} if cname in ("ego", "manhattan") else {}))
             injector = GraftInjector(
                 code, d_model, layer=inject_layer, trainable=(inject == "trainable"),
                 scale=inject_scale, seed=seed, norm_match=code.expected_sq_norm(),

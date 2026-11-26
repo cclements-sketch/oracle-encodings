@@ -162,7 +162,7 @@ def make_code(name: str, grid_n: int, start: str = "adjlist_end", **kw) -> Graft
 
 
 def _import_codes():
-    for mod in ("maze.core.codes_vertex", "maze.core.codes_ego", "maze.core.codes_axdeg"):
+    for mod in ("maze.core.codes_vertex", "maze.core.codes_ego", "maze.core.codes_axdeg", "maze.core.codes_manhattan"):
         try:
             __import__(mod)
         except ImportError:
