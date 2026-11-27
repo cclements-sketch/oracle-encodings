@@ -15,7 +15,8 @@
   </div>
   <nav class="tabs" role="tablist">
     <button role="tab" id="tab-pod" aria-controls="panel-pod" aria-selected="true">Pod</button>
-    <button role="tab" id="tab-experiments" aria-controls="panel-experiments" aria-selected="false">Experiments</button>
+    <button role="tab" id="tab-select" aria-controls="panel-select" aria-selected="false">Select</button>
+    <button role="tab" id="tab-runs" aria-controls="panel-runs" aria-selected="false">Runs</button>
     <button role="tab" id="tab-results" aria-controls="panel-results" aria-selected="false">Results</button>
   </nav>
   <div class="podstate" id="podstate" title="Pod connection"><span class="dot"></span><span id="podstate-text">Pod not checked</span></div>
@@ -63,15 +64,29 @@
     </div>
   </section>
 
-  <!-- ---------------------------------------------------------- Experiments -->
-  <section id="panel-experiments" role="tabpanel" aria-labelledby="tab-experiments" hidden>
-    <div class="cols">
-      <div class="card">
-        <h2>Experiments</h2>
-        <p class="hint">Each graft code registered in <code>maze/core/codes_*.py</code> is one experiment: a model trained with that code grafted into the residual stream, compared with an ungrafted model trained on the same mazes.</p>
-        <div id="codes" class="codes"></div>
+  <!-- --------------------------------------------------------------- Select -->
+  <section id="panel-select" role="tabpanel" aria-labelledby="tab-select" hidden>
+    <div class="card">
+      <div class="cardhead">
+        <h2>Choose experiments</h2>
+        <span class="muted" id="pick-count"></span>
+        <span class="spacer"></span>
+        <button id="btn-pick-all">Select all</button>
+        <button id="btn-pick-new">Select not yet run</button>
+        <button id="btn-pick-none">Clear</button>
       </div>
+      <p class="hint">Each graft code registered in <code>maze/core/codes_*.py</code> is one experiment: a model trained with that code grafted into the residual stream, compared with an ungrafted model trained on the same mazes. The status column is for the settings below.</p>
+      <table id="codes" class="picker">
+        <thead><tr>
+          <th><input id="pick-toggle" type="checkbox" aria-label="Select all experiments"></th>
+          <th>Experiment</th><th>What is grafted</th><th>Defined in</th><th>Status</th>
+        </tr></thead>
+        <tbody></tbody>
+      </table>
+      <div id="codes-empty" class="empty" hidden>No registered graft codes found in maze/core/codes_*.py.</div>
+    </div>
 
+    <div class="cols">
       <div class="card">
         <h2>Settings</h2>
         <div class="fields">
@@ -85,20 +100,29 @@
           <label class="field"><span>Graft starts at</span>
             <select id="start"><option value="ae">&lt;ADJLIST_END&gt;</option><option value="oe">&lt;ORIGIN_END&gt;</option></select></label>
         </div>
-        <label class="check"><input id="baseline" type="checkbox" checked> <span>Also train the ungrafted baseline for these settings <em>skipped if it already exists</em></span></label>
+        <label class="check"><input id="baseline" type="checkbox" checked> <span>Also train the ungrafted baseline for these settings <em id="baseline-status"></em></span></label>
         <p class="hint small" id="steps-hint"></p>
+      </div>
+
+      <div class="card">
+        <h2>Run plan</h2>
+        <ul id="plan" class="plan"></ul>
         <div class="actions">
-          <button class="primary" id="btn-launch">Run on pod</button>
+          <button class="primary" id="btn-launch">Run selected on pod</button>
           <span class="msg" id="launch-msg" role="status"></span>
         </div>
       </div>
     </div>
+  </section>
 
+  <!-- ----------------------------------------------------------------- Runs -->
+  <section id="panel-runs" role="tabpanel" aria-labelledby="tab-runs" hidden>
     <div class="card">
       <div class="cardhead">
         <h2>On the pod</h2>
         <span class="muted" id="gpu"></span>
         <span class="spacer"></span>
+        <span class="msg" id="runs-msg" role="status"></span>
         <span class="muted" id="sync-time"></span>
         <button id="btn-refresh">Refresh</button>
         <button id="btn-resume" hidden>Start queue</button>

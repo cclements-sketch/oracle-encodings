@@ -18,18 +18,25 @@ file), then *Save and test*. *Set up pod* is needed once per pod: it copies `maz
 maze-transformer (this checkout's submodule if it is checked out, otherwise a clone of the pinned commit
 made on the pod), `fire wandb zanj`, and tmux. Run it again after editing anything in `maze/core`.
 
-**Experiments.** One experiment per graft code registered with `@register` in `maze/core/codes_*.py`
-(found by reading the files, so a new `codes_foo.py` shows up by itself; it also has to be listed in
-`GRAFT_CODES` in `maze/core/train.py` before the trainer accepts it). *Run on pod* queues, for the chosen
-grid / seed / maze count / epochs:
+**Select.** One row per graft code registered with `@register` in `maze/core/codes_*.py` (found by
+reading the files, so a new `codes_foo.py` shows up by itself; it also has to be listed in `GRAFT_CODES`
+in `maze/core/train.py` before the trainer accepts it). Tick the experiments to run; each row shows
+whether that experiment has already been run with the settings below it (grid / seed / maze count /
+epochs / graft mode / start). *Select not yet run* ticks everything that still needs running. The run
+plan lists exactly what will be queued:
 
 - one ungrafted baseline (`train.py --inject none`), trained once and shared by every experiment with
   the same settings;
 - one grafted run per ticked code (`train.py --inject fixed|trainable --inject_code <code>`).
 
-Runs train one after another in the tmux session `dash` on the pod, so they keep going if this page, the
-server or your computer is closed. After each training run, `eval_ckpts.py` scores its checkpoints
-(steps 0, 100, 200, 400, then every *Checkpoint every* steps, and the final model).
+Runs that are already done (on this pod, or saved in `local/results/` from an earlier one) or under way
+are skipped; delete a run's file in `local/results/` to train it again on a new pod. The ticks and settings are remembered in
+the browser.
+
+**Runs.** The queue on the pod: state and progress of every run, the pod log, *Stop all*. Runs train one
+after another in the tmux session `dash` on the pod, so they keep going if this page, the server or your
+computer is closed. After each training run, `eval_ckpts.py` scores its checkpoints (steps 0, 100, 200,
+400, then every *Checkpoint every* steps, and the final model).
 
 **Results.** One chart per experiment: solve rate against training step, grafted vs ungrafted. Solve rate
 is `eval_ckpts.py`'s `solved` in the true world: the share of 2,000 held-out mazes where the greedy

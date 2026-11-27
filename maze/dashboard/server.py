@@ -519,10 +519,11 @@ def launch(body: dict) -> dict:
     if not rep["setup"]:
         raise RuntimeError("The pod is not set up yet. Run 'Set up pod' on the Pod tab first.")
     busy = set(rep["queue"])
+    saved = {k for k, j in cached_results().items() if j.get("state") == "done"}   # finished on an earlier pod
     queued, skipped = [], []
     for job_id, code, m, st in wanted:
         state = rep["jobs"].get(job_id, {}).get("state")
-        if job_id in busy or state == "done" or state in ACTIVE:
+        if job_id in busy or job_id in saved or state == "done" or state in ACTIVE:
             skipped.append(job_id)
         else:
             queued.append(f"{job_id} {g} {s} {code} {m} {st} {e} {n} {ck}")

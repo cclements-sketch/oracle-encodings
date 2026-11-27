@@ -121,15 +121,23 @@ dialog {
 }
 dialog::backdrop { background: rgba(0, 0, 0, .45); }
 
-/* ---- experiment list */
-.codes { display: flex; flex-direction: column; }
-.code { display: grid; grid-template-columns: auto 1fr; gap: 2px 10px; padding: 10px 0; border-top: 1px solid var(--border); cursor: pointer; }
-.code:first-child { border-top: 0; padding-top: 0; }
-.code input { grid-row: span 2; align-self: start; margin-top: 4px; }
-.code .name { font-family: var(--mono); font-weight: 650; font-size: 13.5px; }
-.code .file { color: var(--text-2); font-family: var(--mono); font-size: 12px; margin-left: 8px; font-weight: 400; }
-.code .desc { color: var(--text-2); font-size: 13px; }
-.code.off { cursor: default; opacity: .6; }
+/* ---- experiment picker */
+.picker th:first-child, .picker td:first-child { width: 30px; padding-right: 4px; }
+.picker tbody tr { cursor: pointer; }
+.picker tbody tr:hover { background: var(--surface-2); }
+.picker tbody tr.picked { background: color-mix(in srgb, var(--accent) 9%, transparent); }
+.picker tbody tr.off { cursor: default; opacity: .6; }
+.picker .name { font-family: var(--mono); font-weight: 650; font-size: 13.5px; white-space: nowrap; }
+.picker .file { font-family: var(--mono); font-size: 12px; color: var(--text-2); white-space: nowrap; }
+.picker .desc { color: var(--text-2); font-size: 13px; }
+.picker td:last-child { white-space: nowrap; }
+.plan { list-style: none; margin: 0; padding: 0; }
+.plan li { display: flex; gap: 10px; align-items: baseline; padding: 5px 0; border-top: 1px solid var(--border); }
+.plan li:first-child { border-top: 0; }
+.plan .what { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.plan .skip { color: var(--text-2); }
+.plan .verdict { color: var(--text-2); font-size: 12.5px; white-space: nowrap; }
+@media (max-width: 760px) { .picker th:nth-child(4), .picker td:nth-child(4) { display: none; } }
 
 /* ---- jobs */
 table { border-collapse: collapse; width: 100%; }

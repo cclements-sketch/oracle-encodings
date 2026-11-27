@@ -99,7 +99,7 @@ const pct = (v) => (v * 100).toFixed(1) + "%";
 const num = (v) => Number(v).toLocaleString("en-US");
 
 // ------------------------------------------------------------------------------------- tabs
-const TABS = ["pod", "experiments", "results"];
+const TABS = ["pod", "select", "runs", "results"];
 function showTab(name) {
   for (const t of TABS) {
     $("tab-" + t).setAttribute("aria-selected", String(t === name));
@@ -107,6 +107,7 @@ function showTab(name) {
   }
   history.replaceState(null, "", "#" + name);
   if (name === "results") renderResults();      // charts measure nothing, but keep them fresh
+  if (name === "select") renderSelect();
   if (name !== "pod") sync();
 }
 for (const t of TABS) $("tab-" + t).addEventListener("click", () => showTab(t));
@@ -174,41 +175,112 @@ function renderTask(t) {
   log.scrollTop = log.scrollHeight;
   $("btn-setup").disabled = t.running;
   if (t.running) say("setup-msg", "Setting up…");
-  else say("setup-msg", t.ok ? "Setup finished. Go to Experiments." : "Setup failed. See the log below.", t.ok ? "ok" : "bad");
+  else say("setup-msg", t.ok ? "Setup finished. Go to Select." : "Setup failed. See the log below.", t.ok ? "ok" : "bad");
 }
 
-// ------------------------------------------------------------------------------------- experiments tab
-function renderCodes() {
-  const box = $("codes");
-  box.replaceChildren();
-  for (const c of codes) {
-    const input = el("input", { type: "checkbox", value: c.name });
-    if (!c.wired) input.disabled = true;
-    input.addEventListener("change", stepsHint);
-    const title = el("span", { class: "name", text: c.name });
-    title.append(el("span", { class: "file", text: c.file }));
-    const desc = c.wired ? c.summary : "Not listed in GRAFT_CODES in maze/core/train.py, so the trainer will not accept it yet.";
-    box.append(el("label", { class: "code" + (c.wired ? "" : " off") }, input, title, el("span", { class: "desc", text: desc })));
-  }
-  if (!codes.length) box.append(el("div", { class: "empty", text: "No registered graft codes found in maze/core/codes_*.py." }));
+// ------------------------------------------------------------------------------------- select tab
+// Which experiments are ticked, and the settings, are remembered in this browser between visits.
+const SETTING_IDS = ["grid", "seed", "epochs", "n_mazes", "ckpt_every", "mode", "start"];
+let picked = new Set();
+function remember() {
+  try {
+    const keep = { picked: [...picked], baseline: $("baseline").checked };
+    for (const id of SETTING_IDS) keep[id] = $(id).value;
+    localStorage.setItem("maze-dashboard-selection", JSON.stringify(keep));
+  } catch (e) { /* storage unavailable: the selection just lasts until the page is closed */ }
+}
+function recall() {
+  try {
+    const keep = JSON.parse(localStorage.getItem("maze-dashboard-selection") || "null");
+    if (!keep) return;
+    const runnable = new Set(codes.filter((c) => c.wired).map((c) => c.name));
+    picked = new Set((keep.picked || []).filter((n) => runnable.has(n)));
+    for (const id of SETTING_IDS) if (keep[id] !== undefined && keep[id] !== "") $(id).value = keep[id];
+    $("baseline").checked = keep.baseline !== false;
+  } catch (e) { /* ignore a damaged entry */ }
 }
 function settings() {
   return {
-    codes: [...document.querySelectorAll("#codes input:checked")].map((i) => i.value),
+    codes: codes.filter((c) => picked.has(c.name)).map((c) => c.name),
     grid: +$("grid").value, seed: +$("seed").value, epochs: +$("epochs").value,
     n_mazes: +$("n_mazes").value, ckpt_every: +$("ckpt_every").value,
     mode: $("mode").value, start: $("start").value, baseline: $("baseline").checked,
   };
 }
-function stepsHint() {
-  const s = settings();
-  const perEpoch = Math.max(0, Math.floor((s.n_mazes - 100) / 256));   // train.py: val_size 100, batch 256, drop_last
-  const runs = s.codes.length + (s.baseline ? 1 : 0);
-  $("steps-hint").textContent =
-    `${num(perEpoch * s.epochs)} training steps per run (batch size 256). ` +
-    `${runs} run${runs === 1 ? "" : "s"} selected; they train one after another.`;
+// run ids, as server.py builds them
+const groupOf = (s) => `g${s.grid}-s${s.seed}-n${s.n_mazes}-e${s.epochs}`;
+const runId = (s, code) => code === "base" ? `${groupOf(s)}-base` : `${groupOf(s)}-${code}-${s.mode}-${s.start}`;
+// a run known only from this computer's saved results counts if it finished; anything else there is stale
+const kindOf = (j) => !j || (!j.on_pod && j.state !== "done") ? "none"
+  : ACTIVE.includes(j.state) ? "active" : j.state.startsWith("failed") ? "failed" : j.state;
+function statusBadge(j) {
+  const k = kindOf(j);
+  if (k === "none") return el("span", { class: "muted", text: "Not run" });
+  const label = k === "failed" ? "Failed" : (STATE_LABEL[j.state] || j.state);
+  return el("span", { class: "state " + k, text: label });
 }
-for (const id of ["epochs", "n_mazes", "baseline"]) $(id).addEventListener("input", stepsHint);
+const willSkip = (j) => ["done", "active", "queued"].includes(kindOf(j));      // same rule as launch() in server.py
+
+function renderSelect() {
+  const s = settings();
+  const body = $("codes").tBodies[0];
+  body.replaceChildren();
+  for (const c of codes) {
+    const box = el("input", { type: "checkbox", "aria-label": "Select " + c.name });
+    box.checked = picked.has(c.name);
+    box.disabled = !c.wired;
+    const toggle = (on) => { on ? picked.add(c.name) : picked.delete(c.name); remember(); renderSelect(); };
+    box.addEventListener("change", () => toggle(box.checked));
+    const row = el("tr", { class: (c.wired ? "" : "off") + (picked.has(c.name) ? " picked" : "") },
+      el("td", {}, box),
+      el("td", {}, el("span", { class: "name", text: c.name })),
+      el("td", { class: "desc", text: c.wired ? c.summary
+        : "Not listed in GRAFT_CODES in maze/core/train.py, so the trainer will not accept it yet." }),
+      el("td", { class: "file", text: c.file.replace("maze/core/", "") }),
+      el("td", {}, c.wired ? statusBadge(jobs[runId(s, c.name)]) : el("span", { class: "muted", text: "Unavailable" })));
+    if (c.wired) row.addEventListener("click", (ev) => { if (ev.target !== box) toggle(!picked.has(c.name)); });
+    body.append(row);
+  }
+  $("codes").hidden = !codes.length;
+  $("codes-empty").hidden = !!codes.length;
+  const runnable = codes.filter((c) => c.wired);
+  $("pick-count").textContent = `${picked.size} of ${runnable.length} selected`;
+  $("pick-toggle").checked = runnable.length > 0 && picked.size === runnable.length;
+  $("pick-toggle").indeterminate = picked.size > 0 && picked.size < runnable.length;
+
+  // run plan: what Run would queue, and what the pod already has
+  const base = jobs[runId(s, "base")];
+  $("baseline-status").textContent = kindOf(base) === "none" ? "not trained yet"
+    : willSkip(base) ? `already ${kindOf(base) === "done" ? "trained" : "under way"}, will be reused` : "will be retrained";
+  const rows = [];
+  if (s.baseline) rows.push({ what: "Ungrafted baseline", j: base });
+  for (const name of s.codes) rows.push({ what: `${name}, ${s.mode}, from ${START_LABEL[s.start]}`, j: jobs[runId(s, name)] });
+  const plan = $("plan");
+  plan.replaceChildren();
+  let toRun = 0;
+  for (const r of rows) {
+    const skip = willSkip(r.j), k = kindOf(r.j);
+    if (!skip) toRun++;
+    const verdict = skip ? (k === "done" ? "already done, skipped" : "already under way, skipped")
+      : k === "failed" ? "failed before, will retry" : "will run";
+    plan.append(el("li", { class: skip ? "skip" : "" }, el("span", { class: "what", text: r.what }), el("span", { class: "verdict", text: verdict })));
+  }
+  if (!rows.length) plan.append(el("li", { class: "skip", text: "Nothing selected. Tick one or more experiments above." }));
+  const perEpoch = Math.max(0, Math.floor((s.n_mazes - 100) / 256));   // train.py: val_size 100, batch 256, drop_last
+  $("steps-hint").textContent = `${num(perEpoch * s.epochs)} training steps per run (batch size 256). Runs train one after another.`;
+  $("btn-launch").textContent = toRun ? `Run ${toRun} on pod` : "Run selected on pod";
+  $("btn-launch").disabled = toRun === 0;
+}
+function pick(names) { picked = new Set(names); remember(); renderSelect(); }
+const runnableNames = () => codes.filter((c) => c.wired).map((c) => c.name);
+$("btn-pick-all").addEventListener("click", () => pick(runnableNames()));
+$("btn-pick-none").addEventListener("click", () => pick([]));
+$("btn-pick-new").addEventListener("click", () => {
+  const s = settings();
+  pick(runnableNames().filter((n) => !willSkip(jobs[runId(s, n)])));
+});
+$("pick-toggle").addEventListener("change", () => pick($("pick-toggle").checked ? runnableNames() : []));
+for (const id of [...SETTING_IDS, "baseline"]) $(id).addEventListener("input", () => { remember(); renderSelect(); });
 
 $("btn-launch").addEventListener("click", async () => {
   $("btn-launch").disabled = true;
@@ -218,19 +290,21 @@ $("btn-launch").addEventListener("click", async () => {
     const parts = [];
     if (r.queued.length) parts.push(`Queued ${r.queued.length} run${r.queued.length === 1 ? "" : "s"}.`);
     if (r.skipped.length) parts.push(`${r.skipped.length} already done or in progress.`);
-    say("launch-msg", parts.join(" ") || "Nothing to queue.", "ok");
-    await sync();
-  } catch (e) { say("launch-msg", e.message, "bad"); }
-  $("btn-launch").disabled = false;
+    say("launch-msg", "");
+    say("runs-msg", parts.join(" ") || "Nothing to queue.", "ok");
+    showTab("runs");
+  } catch (e) { say("launch-msg", e.message, "bad"); renderSelect(); }
 });
+
+// ------------------------------------------------------------------------------------- runs tab
 $("btn-refresh").addEventListener("click", () => sync(false));
 $("btn-stop").addEventListener("click", async () => {
   if (!confirm("Stop the run in progress and clear the queue on the pod? Finished runs are kept.")) return;
-  try { await api("/api/stop", {}); } catch (e) { say("launch-msg", e.message, "bad"); }
+  try { await api("/api/stop", {}); say("runs-msg", ""); } catch (e) { say("runs-msg", e.message, "bad"); }
   sync();
 });
 $("btn-resume").addEventListener("click", async () => {
-  try { await api("/api/resume", {}); } catch (e) { say("launch-msg", e.message, "bad"); }
+  try { await api("/api/resume", {}); } catch (e) { say("runs-msg", e.message, "bad"); }
   sync();
 });
 
@@ -242,7 +316,7 @@ function renderJobs() {
   const body = $("jobs").tBodies[0];
   body.replaceChildren();
   const order = { active: 0, queued: 1, failed: 2, done: 3 };
-  const kind = (j) => ACTIVE.includes(j.state) ? "active" : j.state.startsWith("failed") ? "failed" : j.state;
+  const kind = kindOf;
   const list = Object.values(jobs).filter((j) => j.on_pod)
     .sort((a, b) => (order[kind(a)] - order[kind(b)]) || a.id.localeCompare(b.id));
   for (const j of list) {
@@ -263,7 +337,7 @@ function renderJobs() {
 }
 
 async function sync(quiet = true) {
-  if (!$("host").value) { setPodState("", "No pod yet"); renderJobs(); renderResults(); return; }
+  if (!$("host").value) { setPodState("", "No pod yet"); renderJobs(); renderSelect(); renderResults(); return; }
   try {
     pod = await api("/api/sync", {}, { quiet });
   } catch (e) {
@@ -287,6 +361,7 @@ async function sync(quiet = true) {
   $("status-log").textContent = pod.status.join("\n") || "(empty)";
   $("btn-resume").hidden = !pod.stalled;
   renderJobs();
+  renderSelect();
   renderResults();
   clearTimeout(pollTimer);
   if (pod.running) pollTimer = setTimeout(() => { if (!document.hidden) sync(); else pollTimer = setTimeout(sync, 15000); }, 15000);
@@ -471,10 +546,10 @@ function plot(series) {
     codes = s.codes; jobs = s.jobs;
     $("btn-forget").hidden = !s.unlocked;
     fillConfig(s.config);
-    renderCodes(); stepsHint(); renderTask(s.task);
+    recall(); renderSelect(); renderTask(s.task);
     if (s.task.running) watchTask();
-    const want = location.hash.slice(1);
-    showTab(TABS.includes(want) ? want : (s.config.host ? "experiments" : "pod"));
+    const want = location.hash.slice(1).replace(/^experiments$/, "select");   // old bookmark
+    showTab(TABS.includes(want) ? want : (s.config.host ? "select" : "pod"));
     if ($("panel-pod").hidden === false && s.config.host) sync();
   } catch (e) { setPodState("bad", e.message); }
 })();
