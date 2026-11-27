@@ -24,6 +24,8 @@ Timing (`code.start`, saved in the checkpoint as "start"):
   origin_end    active from the <ORIGIN_END> token on (after the origin coordinate);
                 the same rule for static and dynamic codes, so they are timing-matched.
 Every generated token is active under both rules (generation is after <PATH_START>).
+The `solpath` code (codes_solpath.py) ignores `start`: it writes on every coordinate
+token, the adjacency list included, and is not decodable (like `manhattan`).
 
 Checkpoint format (injector.final.pt / injector.iter_*.pt): {"W": [F, d], "code": name,
 "code_meta": {...}, "start", "layer", "scale", ...}. Legacy edge/onion files carry "W_inj"
@@ -100,6 +102,11 @@ class GraftCode:
         the onion code, whose C is already norm-matched); codes override it."""
         return float(2 * self.grid_n ** 2)
 
+    def init_directions(self, d_model: int, generator: torch.Generator):
+        """Optional: the injector's initial W [n_features, d_model], drawn from `generator`.
+        None (the default) = one random unit direction per feature."""
+        return None
+
     def meta(self) -> dict:
         return {}
 
@@ -150,7 +157,8 @@ def register(cls):
 
 
 def make_code(name: str, grid_n: int, start: str = "adjlist_end", **kw) -> GraftCode:
-    """name: edge | onion-checker | onion-full | vertex | degree | ego | axdeg | axdeg1h (see codes_*.py)."""
+    """name: edge | onion-checker | onion-full | vertex | degree | ego | manhattan | solpath | axdeg | axdeg1h
+    (see codes_*.py)."""
     if name.startswith("onion-"):
         code = OnionCode(grid_n, layout=name.removeprefix("onion-"), **kw)
     else:
@@ -162,7 +170,8 @@ def make_code(name: str, grid_n: int, start: str = "adjlist_end", **kw) -> Graft
 
 
 def _import_codes():
-    for mod in ("maze.core.codes_vertex", "maze.core.codes_ego", "maze.core.codes_axdeg", "maze.core.codes_manhattan"):
+    for mod in ("maze.core.codes_vertex", "maze.core.codes_ego", "maze.core.codes_axdeg", "maze.core.codes_manhattan",
+                "maze.core.codes_solpath"):
         try:
             __import__(mod)
         except ImportError:
@@ -178,8 +187,14 @@ class GraftInjector(torch.nn.Module):
         self.code, self.layer, self.scale = code, layer, scale
         self.feature_mode = "complete"
         gen = torch.Generator().manual_seed(seed)
-        w = torch.randn(code.n_features, d_model, generator=gen)
-        w = w / w.norm(dim=-1, keepdim=True)
+        # a code may fix its own directions (e.g. solpath needs exactly perpendicular
+        # ones); every other code gets one random unit direction per feature
+        init = getattr(code, "init_directions", None)
+        w = init(d_model, gen) if init is not None else None
+        if w is None:
+            w = torch.randn(code.n_features, d_model, generator=gen)
+            w = w / w.norm(dim=-1, keepdim=True)
+        assert tuple(w.shape) == (code.n_features, d_model), tuple(w.shape)
         self.W = torch.nn.Parameter(w, requires_grad=trainable)
         # norm_match: expected squared feature norm the code wants matched to the edge
         # code's 2n^2 (e.g. a one-hot code with k active features passes k)
