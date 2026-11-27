@@ -332,6 +332,20 @@ def submodule_pin(name: str) -> tuple[str, str]:
         return url, ""
 
 
+# maze-transformer's dependencies keep numpy at 1.x, but pip also pulls the newest pyarrow (through
+# `datasets`, which transformer_lens imports), and new pyarrow releases refuse to load without numpy 2.
+# pyarrow's package metadata does not say so, so pip cannot notice.  If pyarrow does not import, step
+# back through older releases until `datasets` loads; numpy and everything else are left alone.
+PYARROW_FIX = (
+    "python -c 'import pyarrow' 2>/dev/null || { "
+    "echo '     pyarrow does not load with the installed numpy; looking for an older pyarrow that does'; "
+    "for v in 21.0.0 20.0.0 19.0.1 18.1.0 17.0.0; do "
+    "pip install -q --break-system-packages pyarrow==$v 2>&1 | grep -v -i 'warning\\|notice' | tail -1; "
+    "if python -c 'import pyarrow, datasets' 2>/dev/null; then echo \"     using pyarrow $v\"; break; fi; "
+    "done; }; "
+)
+
+
 def setup_pod(wandb_key: str):
     TASK.log("1/5  checking the connection")
     stream("echo connected to $(hostname); nvidia-smi --query-gpu=name,memory.total --format=csv,noheader", timeout=60)
@@ -379,6 +393,7 @@ def setup_pod(wandb_key: str):
         "set -e; cd /workspace/maze-transformer; "
         "pip install -q --break-system-packages -e . 2>&1 | grep -v -i 'warning\\|notice' | tail -2; "
         "pip install -q --break-system-packages fire wandb zanj 2>&1 | grep -v -i 'warning\\|notice' | tail -1; "
+        + PYARROW_FIX +
         "command -v tmux >/dev/null || (apt-get update -qq && apt-get install -y -qq tmux >/dev/null); "
         "command -v flock >/dev/null || (apt-get install -y -qq util-linux >/dev/null); "
         "cd /workspace && python -c \"import maze._pathsetup, maze.core.train, torch; "
