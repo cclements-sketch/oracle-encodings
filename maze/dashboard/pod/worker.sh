@@ -1,0 +1,54 @@
+#!/bin/bash
+# POD-SIDE worker for the dashboard (maze/dashboard): train ONE model, then score its checkpoints.
+#   bash /workspace/maze/dashboard/pod/worker.sh <id> <grid> <seed> <code> <mode> <start> <epochs> <n_mazes> <ckpt_every>
+#     code   a graft code registered in maze/core/codes_*.py, or "base" (no graft)
+#     mode   fixed | trainable | none        start  ae (<ADJLIST_END>) | oe (<ORIGIN_END>)
+# Same trainer flags and the same wandb watchdog as maze/paper/codes/worker.sh, but only the solve-rate
+# evaluation (maze/paper/curves/eval_ckpts.py) runs afterwards -- no probes / ablations / distance sets.
+# Everything lands in /workspace/dash/runs/<id>/ ; the file `state` there is what the dashboard reads.
+cd /workspace; export PYTHONUNBUFFERED=1
+id=$1; g=$2; s=$3; code=$4; m=$5; st=$6; E=$7; N=$8; CK=$9
+ROOT=/workspace/dash; JOB=$ROOT/runs/$id; ST=$ROOT/STATUS
+mkdir -p "$JOB" /workspace/data /workspace/evalsets
+[ -f "$JOB/DONE" ] && { echo "[$(date +%H:%M:%S)] $id already done, skipped" >> $ST; exit 0; }
+say()   { echo "[$(date +%H:%M:%S)] $id: $1" >> $ST; }
+state() { echo "$1" > "$JOB/state"; }
+fail()  { say "$1"; state "failed: $1"; exit 1; }
+[ -f ~/.netrc ] && grep -q api.wandb.ai ~/.netrc || export WANDB_MODE=offline   # no key on the pod -> log offline
+
+START=$( [ "$st" = oe ] && echo origin_end || echo adjlist_end )
+tcode=$code; [ "$code" = base ] && { tcode=edge; m=none; START=adjlist_end; }   # the trainer ignores the code when --inject none
+TRAIN_FLAGS="--dataset_base_path /workspace/data --wandb_project maze-codes --padding_mode right --precision bf16 --save_zanj False --zanj_final True --ckpt_every $CK --ckpt_early 0,100,200,400 --loss_csv True --n_mazes $N --grid_n $g --seed $s"
+
+state "testing"; say "start (g$g s$s $code $m $st e$E n$N)"
+for t in test_graft_start test_${code%1h}; do    # this job's code test, as in paper/codes/worker.sh
+  [ -f maze/core/tests/$t.py ] || continue
+  python -u maze/core/tests/$t.py > "$JOB/$t.log" 2>&1 || fail "$t FAILED"
+done
+
+state "dataset"
+python -u maze/core/train.py --inject none --base_path $ROOT/pretok $TRAIN_FLAGS --pretok_only > "$JOB/pretok.log" 2>&1 || fail "DATASET FAILED"
+
+state "training"; say "dataset ready; training"
+LOG=$JOB/train.log; base=$JOB/run
+rm -rf "$base"      # a half-finished earlier attempt would confuse the run-dir lookup below
+python -u maze/core/train.py --inject $m --inject_code $tcode --inject_start $START --base_path $base --epochs $E $TRAIN_FLAGS > $LOG 2>&1 &
+pid=$!
+finddir() { RUN=$(ls -d $base/fast-inj-$m-*/ $base/fast-baseline*/ 2>/dev/null | head -1); RUN=${RUN%/}; }
+# watchdog: wandb shutdown sometimes hangs train.py after "done" (final checkpoints already written) -> kill it and carry on
+while kill -0 $pid 2>/dev/null; do
+  finddir
+  if [ -n "$RUN" ] && [ -f "$RUN/model.final.pt" ] && grep -q "INFO done" $LOG; then
+    sleep 90; kill -0 $pid 2>/dev/null && { kill $pid; sleep 5; pkill -9 -f wandb-service; say "watchdog: killed hung trainer after done"; }; break
+  fi
+  sleep 30
+done
+wait $pid 2>/dev/null; rc=$?
+finddir
+[ -n "$RUN" ] && [ -f "$RUN/model.final.pt" ] || fail "TRAIN FAILED rc=$rc (see $LOG)"
+
+state "evaluating"; say "training done; scoring checkpoints"
+python -u maze/paper/curves/eval_ckpts.py --run_dir "$RUN" --grid_n $g > "$JOB/eval.log" 2>&1 || fail "EVAL FAILED (see $JOB/eval.log)"
+[ -f "$RUN/eval/metrics.json" ] || fail "EVAL wrote no metrics.json"
+rm -rf "$RUN/checkpoints/"model.iter_*.pt "$RUN/wandb"     # keep model.final.pt + injector checkpoints, drop the bulk
+touch "$JOB/DONE"; state "done"; say "done"

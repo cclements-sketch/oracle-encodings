@@ -1,0 +1,157 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Maze graft experiments</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="top">
+  <div class="brand">
+    <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><path d="M3 3h18v18H9v-6h6V9H3z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></svg>
+    <h1>Maze graft experiments</h1>
+  </div>
+  <nav class="tabs" role="tablist">
+    <button role="tab" id="tab-pod" aria-controls="panel-pod" aria-selected="true">Pod</button>
+    <button role="tab" id="tab-experiments" aria-controls="panel-experiments" aria-selected="false">Experiments</button>
+    <button role="tab" id="tab-results" aria-controls="panel-results" aria-selected="false">Results</button>
+  </nav>
+  <div class="podstate" id="podstate" title="Pod connection"><span class="dot"></span><span id="podstate-text">Pod not checked</span></div>
+</header>
+
+<main>
+  <!-- ------------------------------------------------------------------ Pod -->
+  <section id="panel-pod" role="tabpanel" aria-labelledby="tab-pod">
+    <div class="cols">
+      <div class="card">
+        <h2>RunPod connection</h2>
+        <p class="hint">In the RunPod console open your pod, choose <b>Connect</b>, and copy the line under <b>SSH over exposed TCP</b>. Paste it here to fill in the fields.</p>
+        <label class="field wide">
+          <span>Paste the ssh command</span>
+          <input id="paste" type="text" spellcheck="false" autocomplete="off" placeholder="ssh root@203.0.113.7 -p 22045 -i ~/.ssh/id_ed25519">
+        </label>
+        <div class="fields">
+          <label class="field"><span>Host</span><input id="host" type="text" spellcheck="false" autocomplete="off" placeholder="203.0.113.7"></label>
+          <label class="field narrow"><span>Port</span><input id="port" type="text" inputmode="numeric" autocomplete="off" placeholder="22"></label>
+          <label class="field narrow"><span>User</span><input id="user" type="text" spellcheck="false" autocomplete="off" placeholder="root"></label>
+          <label class="field wide"><span>Private key file <em>optional if ssh already finds it; you are asked for its passphrase if it has one</em></span><input id="key" type="text" spellcheck="false" autocomplete="off" placeholder="C:\Users\you\.ssh\id_ed25519"></label>
+        </div>
+        <div class="actions">
+          <button class="primary" id="btn-save">Save and test</button>
+          <button id="btn-forget" hidden>Forget passphrase</button>
+          <span class="msg" id="pod-msg" role="status"></span>
+        </div>
+        <p class="hint small">Saved to <code>maze/dashboard/local/pod.json</code> on this computer. That folder is git-ignored.</p>
+      </div>
+
+      <div class="card">
+        <h2>Set up the pod</h2>
+        <p class="hint">Needed once per pod. It copies <code>maze/core</code>, the checkpoint evaluator and the worker scripts to <code>/workspace</code>, then installs maze-transformer and tmux. Run it again after you change code in <code>maze/core</code>.</p>
+        <label class="field wide">
+          <span>Weights &amp; Biases API key <em>optional</em></span>
+          <input id="wandb" type="password" autocomplete="off" placeholder="leave empty to log offline">
+        </label>
+        <p class="hint small">The key goes straight to the pod's <code>~/.netrc</code> and is not stored on this computer. Without one, runs log to W&amp;B offline.</p>
+        <div class="actions">
+          <button id="btn-setup">Set up pod</button>
+          <span class="msg" id="setup-msg" role="status"></span>
+        </div>
+        <pre class="log" id="setup-log" hidden></pre>
+      </div>
+    </div>
+  </section>
+
+  <!-- ---------------------------------------------------------- Experiments -->
+  <section id="panel-experiments" role="tabpanel" aria-labelledby="tab-experiments" hidden>
+    <div class="cols">
+      <div class="card">
+        <h2>Experiments</h2>
+        <p class="hint">Each graft code registered in <code>maze/core/codes_*.py</code> is one experiment: a model trained with that code grafted into the residual stream, compared with an ungrafted model trained on the same mazes.</p>
+        <div id="codes" class="codes"></div>
+      </div>
+
+      <div class="card">
+        <h2>Settings</h2>
+        <div class="fields">
+          <label class="field narrow"><span>Grid size</span><input id="grid" type="number" min="3" max="20" value="6"></label>
+          <label class="field narrow"><span>Seed</span><input id="seed" type="number" min="0" value="0"></label>
+          <label class="field narrow"><span>Epochs</span><input id="epochs" type="number" min="1" max="100" value="1"></label>
+          <label class="field"><span>Training mazes</span><input id="n_mazes" type="number" min="1000" step="1000" value="2000000"></label>
+          <label class="field"><span>Checkpoint every (steps)</span><input id="ckpt_every" type="number" min="1" value="800"></label>
+          <label class="field"><span>Graft directions</span>
+            <select id="mode"><option value="fixed">fixed (random, frozen)</option><option value="trainable">trainable</option></select></label>
+          <label class="field"><span>Graft starts at</span>
+            <select id="start"><option value="ae">&lt;ADJLIST_END&gt;</option><option value="oe">&lt;ORIGIN_END&gt;</option></select></label>
+        </div>
+        <label class="check"><input id="baseline" type="checkbox" checked> <span>Also train the ungrafted baseline for these settings <em>skipped if it already exists</em></span></label>
+        <p class="hint small" id="steps-hint"></p>
+        <div class="actions">
+          <button class="primary" id="btn-launch">Run on pod</button>
+          <span class="msg" id="launch-msg" role="status"></span>
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="cardhead">
+        <h2>On the pod</h2>
+        <span class="muted" id="gpu"></span>
+        <span class="spacer"></span>
+        <span class="muted" id="sync-time"></span>
+        <button id="btn-refresh">Refresh</button>
+        <button id="btn-resume" hidden>Start queue</button>
+        <button class="danger" id="btn-stop">Stop all</button>
+      </div>
+      <div id="jobs-empty" class="empty">Nothing has been queued yet.</div>
+      <table id="jobs" class="jobs" hidden>
+        <thead><tr><th>Run</th><th>Experiment</th><th>Settings</th><th>State</th><th>Progress</th></tr></thead>
+        <tbody></tbody>
+      </table>
+      <details class="statuslog">
+        <summary>Pod log</summary>
+        <pre class="log" id="status-log"></pre>
+      </details>
+    </div>
+  </section>
+
+  <!-- -------------------------------------------------------------- Results -->
+  <section id="panel-results" role="tabpanel" aria-labelledby="tab-results" hidden>
+    <div class="filters">
+      <label class="field"><span>Training setup</span><select id="group"></select></label>
+      <label class="field"><span>Step axis</span>
+        <select id="xscale"><option value="linear">linear</option><option value="log">log (early training)</option></select></label>
+      <label class="check inline"><input id="show-table" type="checkbox"> <span>Show tables</span></label>
+      <span class="spacer"></span>
+      <span class="muted" id="results-note"></span>
+    </div>
+    <div id="charts" class="charts"></div>
+    <div id="results-empty" class="empty big" hidden>
+      <p><b>No results yet.</b></p>
+      <p>Solve-rate curves appear here once a run has finished training and its checkpoints are being scored.</p>
+    </div>
+  </section>
+</main>
+
+<dialog id="unlock" aria-labelledby="unlock-title">
+  <form method="dialog" id="unlock-form">
+    <h2 id="unlock-title">SSH key passphrase</h2>
+    <p class="hint" id="unlock-why"></p>
+    <label class="field wide">
+      <span>Passphrase</span>
+      <input id="unlock-pass" type="password" autocomplete="off" required>
+    </label>
+    <p class="hint small">Kept in the dashboard server's memory until you stop it. It is not written to disk and not sent to the pod.</p>
+    <div class="actions">
+      <button class="primary" id="unlock-ok" value="ok">Unlock</button>
+      <button type="button" id="unlock-cancel">Cancel</button>
+      <span class="msg" id="unlock-msg" role="status"></span>
+    </div>
+  </form>
+</dialog>
+
+<div id="tooltip" class="tooltip" hidden></div>
+<script src="app.js"></script>
+</body>
+</html>
