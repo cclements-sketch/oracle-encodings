@@ -52,9 +52,9 @@
         <p class="hint">Needed once per pod. It copies <code>maze/core</code>, the checkpoint evaluator and the worker scripts to <code>/workspace</code>, then installs maze-transformer and tmux. Run it again after you change code in <code>maze/core</code>.</p>
         <label class="field wide">
           <span>Weights &amp; Biases API key <em>optional</em></span>
-          <input id="wandb" type="password" autocomplete="off" placeholder="leave empty to log offline">
+          <input id="wandb" type="password" autocomplete="off" placeholder="from wandb.ai/authorize">
         </label>
-        <p class="hint small">The key goes straight to the pod's <code>~/.netrc</code> and is not stored on this computer. Without one, runs log to W&amp;B offline.</p>
+        <p class="hint small">Needed for "Upload the results to Weights &amp; Biases, then terminate the pod" on the Runs tab. The key goes to the pod's <code>~/.netrc</code>; this computer keeps it only in the server's memory. Training itself logs offline unless you switch live logging on there.</p>
         <div class="actions">
           <button id="btn-setup">Set up pod</button>
           <span class="msg" id="setup-msg" role="status"></span>
@@ -126,7 +126,7 @@
         <span class="muted" id="sync-time"></span>
         <button id="btn-refresh">Refresh</button>
         <button id="btn-resume" hidden>Start queue</button>
-        <button class="danger" id="btn-stop">Stop all</button>
+        <button class="danger" id="btn-stop">Cancel runs</button>
       </div>
       <div id="jobs-empty" class="empty">Nothing has been queued yet.</div>
       <table id="jobs" class="jobs" hidden>
@@ -137,6 +137,35 @@
         <summary>Pod log</summary>
         <pre class="log" id="status-log"></pre>
       </details>
+    </div>
+
+    <div class="card">
+      <h2>When the runs finish</h2>
+      <div class="fields">
+        <label class="field wide"><span>What should happen</span>
+          <select id="finish-mode">
+            <option value="none">Nothing: leave the pod running</option>
+            <option value="download-stop">Save the results to my Downloads folder, then stop the pod (this computer must stay on)</option>
+            <option value="upload-terminate">Upload the results to Weights &amp; Biases, then terminate the pod (works with this computer off)</option>
+          </select></label>
+      </div>
+      <label class="check"><input id="finish-models" type="checkbox" checked> <span>Include the trained model files <em>about 70 MB per run; without them only logs, losses and scores are saved</em></span></label>
+      <label class="check" id="finish-online-row"><input id="finish-online" type="checkbox"> <span>Also log training live to Weights &amp; Biases <em>uploads each final model again, about 70 MB more per run</em></span></label>
+      <p class="hint small" id="finish-explain"></p>
+      <p class="msg bad" id="finish-warn" role="alert" hidden></p>
+      <div class="actions">
+        <button id="btn-save-now">Save results now</button>
+        <button class="danger" id="btn-stop-pod">Save results and stop pod now</button>
+        <span class="msg" id="finish-msg" role="status"></span>
+      </div>
+      <div class="wandb-fetch">
+        <h3>Results in Weights &amp; Biases</h3>
+        <p class="hint small">Copies every run that a pod uploaded into <code class="finish-dir"></code> and adds its scores to the Results tab. Needs <code>pip install wandb</code> on this computer.</p>
+        <div class="fields">
+          <label class="field"><span>W&amp;B API key <em>only if this computer is not logged in to wandb</em></span><input id="wandb-fetch-key" type="password" autocomplete="off"></label>
+        </div>
+        <div class="actions"><button id="btn-wandb-fetch">Get results from W&amp;B</button></div>
+      </div>
     </div>
   </section>
 

@@ -14,7 +14,11 @@ mkdir -p "$JOB" /workspace/data /workspace/evalsets
 say()   { echo "[$(date +%H:%M:%S)] $id: $1" >> $ST; }
 state() { echo "$1" > "$JOB/state"; }
 fail()  { say "$1"; state "failed: $1"; exit 1; }
-[ -f ~/.netrc ] && grep -q api.wandb.ai ~/.netrc || export WANDB_MODE=offline   # no key on the pod -> log offline
+# Training logs to W&B offline unless the dashboard's "log training live" option is on AND the pod has a key.
+# (Online, the trainer also uploads the final model twice, ~70 MB per run; the results upload in
+# finish.sh is separate and does not need this.)
+TRAIN_ONLINE=0; [ -f $ROOT/finish.conf ] && . $ROOT/finish.conf
+{ [ "$TRAIN_ONLINE" = 1 ] && [ -f ~/.netrc ] && grep -q api.wandb.ai ~/.netrc; } || export WANDB_MODE=offline
 
 START=$( [ "$st" = oe ] && echo origin_end || echo adjlist_end )
 tcode=$code; [ "$code" = base ] && { tcode=edge; m=none; START=adjlist_end; }   # the trainer ignores the code when --inject none

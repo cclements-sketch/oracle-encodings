@@ -299,7 +299,7 @@ $("btn-launch").addEventListener("click", async () => {
 // ------------------------------------------------------------------------------------- runs tab
 $("btn-refresh").addEventListener("click", () => sync(false));
 $("btn-stop").addEventListener("click", async () => {
-  if (!confirm("Stop the run in progress and clear the queue on the pod? Finished runs are kept.")) return;
+  if (!confirm("Cancel the run in progress and clear the queue on the pod? Finished runs are kept, and the pod stays on.")) return;
   try { await api("/api/stop", {}); say("runs-msg", ""); } catch (e) { say("runs-msg", e.message, "bad"); }
   sync();
 });
@@ -307,6 +307,78 @@ $("btn-resume").addEventListener("click", async () => {
   try { await api("/api/resume", {}); } catch (e) { say("runs-msg", e.message, "bad"); }
   sync();
 });
+
+// "When the runs finish".  download-stop is done by server.py, upload-terminate by the pod itself.
+let finish = null;
+const FINISH_EXPLAIN = {
+  "none": () => "The pod keeps running (and billing) until you stop it.",
+  "download-stop": (f) => `Saved to ${f.dir}, one folder per run. server.py on this computer does this, so keep it running and the computer awake; the page itself can be closed. The pod is stopped, not deleted: /workspace is kept (RunPod still bills its storage), installed packages are not, so run Set up pod again after restarting it.`,
+  "upload-terminate": () => "The pod does this itself, so your computer can be off. Each finished run is uploaded to your W&B project maze-dashboard-results and read back to check it. Only then is the pod terminated, which deletes the pod and everything on it, including the generated maze dataset. If the upload fails or cannot be checked, the pod is stopped instead and the results stay on /workspace. Afterwards use Get results from W&B below. The free W&B plan has a storage limit, so leave the model files out if you run many experiments.",
+};
+function renderFinish(f) {
+  if (!f) return;
+  finish = f;
+  $("finish-mode").value = f.mode;
+  $("finish-models").checked = f.models;
+  $("finish-online").checked = f.train_online;
+  for (const n of document.querySelectorAll(".finish-dir")) n.textContent = f.dir;
+  $("finish-explain").textContent = FINISH_EXPLAIN[f.mode](f);
+  $("btn-save-now").disabled = $("btn-stop-pod").disabled = $("btn-wandb-fetch").disabled = f.busy;
+  // the pod can only upload with a key, and only shuts itself down if it was told to
+  let warn = "";
+  if (f.mode === "upload-terminate" && pod && pod.reachable && pod.setup) {
+    if (!pod.wandb_key) warn = "This pod has no W&B key, so it cannot upload: it would stop instead of terminating. Run Set up pod on the Pod tab with your key.";
+    else if (!pod.pod_conf.includes("MODE=upload-terminate")) warn = "The pod has not received this setting yet. Change it again or start runs to send it.";
+  }
+  if (f.push_error) warn = "Saved here, but " + f.push_error + ". It is sent again when you start runs.";
+  $("finish-warn").textContent = warn;
+  $("finish-warn").hidden = !warn;
+  let text = f.message, kind = f.phase === "error" ? "bad" : (f.phase === "stopped" || f.phase === "saved") ? "ok" : "";
+  if (!f.busy && (f.phase === "idle" || f.phase === "waiting")) {
+    kind = "";
+    text = f.mode !== "download-stop" ? "" : f.armed ? (f.message || "Waiting for the runs to finish.")
+      : "Nothing is running. This takes effect for the next runs you start.";
+  }
+  say("finish-msg", text, kind);
+}
+async function setFinish() {
+  const mode = $("finish-mode").value;
+  if (mode === "upload-terminate" && (!finish || finish.mode !== mode) && !confirm(
+    "When the runs finish, the pod will upload the results to Weights & Biases and then TERMINATE itself. " +
+    "Terminating deletes the pod and everything on it. Continue?")) { renderFinish(finish); return; }
+  try {
+    renderFinish(await api("/api/finish", { mode, models: $("finish-models").checked, train_online: $("finish-online").checked }));
+    sync();
+  } catch (e) { renderFinish(finish); say("finish-msg", e.message, "bad"); }
+}
+for (const id of ["finish-mode", "finish-models", "finish-online"]) $(id).addEventListener("change", setFinish);
+async function finishNow(stop) {
+  const going = pod && (pod.running || pod.queue.length);
+  if (stop && !confirm(going
+    ? "Runs are still going. Stopping the pod now ends them; unfinished runs are lost. Save what is finished and stop the pod?"
+    : "Save the results to Downloads and stop the pod?")) return;
+  try {
+    renderFinish(await api("/api/finish/now", { stop, force: stop }));
+    sync();
+  } catch (e) { say("finish-msg", e.message, "bad"); }
+}
+$("btn-save-now").addEventListener("click", () => finishNow(false));
+$("btn-stop-pod").addEventListener("click", () => finishNow(true));
+$("btn-wandb-fetch").addEventListener("click", async () => {
+  try {
+    renderFinish(await api("/api/wandb/fetch", { key: $("wandb-fetch-key").value }));
+    $("wandb-fetch-key").value = "";
+    watchFinish();
+  } catch (e) { say("finish-msg", e.message, "bad"); }
+});
+async function watchFinish() {      // the pod may be gone, so poll the server directly rather than sync()
+  let s;
+  try { s = await api("/api/state"); } catch (e) { return; }
+  renderFinish(s.finish);
+  if (s.finish.busy) { setTimeout(watchFinish, 2000); return; }
+  jobs = { ...s.jobs, ...Object.fromEntries(Object.entries(jobs).filter(([, j]) => j.on_pod)) };
+  renderSelect(); renderResults();
+}
 
 function describe(j) {
   if (j.code === "base") return "ungrafted baseline";
@@ -324,7 +396,7 @@ function renderJobs() {
     const label = k === "failed" ? "Failed" : (STATE_LABEL[j.state] || j.state);
     let progress = j.progress;
     if (k === "failed") progress = j.state.replace(/^failed: /, "").replace(/^[^:]+: /, "");
-    if (k === "done") progress = `${j.series.length} checkpoints scored`;
+    if (k === "done") progress = `${j.series.length} checkpoints scored` + (pod && pod.uploaded.includes(j.id) ? ", uploaded to W&B" : "");
     body.append(el("tr", {},
       el("td", { text: j.id }),
       el("td", { text: describe(j) }),
@@ -346,9 +418,15 @@ async function sync(quiet = true) {
     return;
   }
   jobs = pod.jobs;
-  if (!pod.reachable) {
+  renderFinish(pod.finish);
+  const stopped = pod.finish.phase === "stopped" && !pod.reachable;
+  if (stopped) {
+    setPodState("", "Pod stopped");
+    $("jobs-empty").textContent = "The pod is stopped. " + pod.finish.message;
+  } else if (!pod.reachable) {
     setPodState("bad", pod.error.startsWith("the status script") ? "Pod status unavailable" : "Pod unreachable");
-    $("jobs-empty").textContent = "Could not get the pod's status: " + pod.error;
+    $("jobs-empty").textContent = "Could not get the pod's status: " + pod.error +
+      (pod.finish.mode === "upload-terminate" ? " If its runs had finished, the pod has uploaded the results and terminated itself: check the RunPod console, then use Get results from W&B." : "");
   } else if (!pod.setup) {
     setPodState("ok", "Pod connected, not set up");
     $("jobs-empty").textContent = "The pod is not set up yet. Use the Pod tab first.";
@@ -364,7 +442,8 @@ async function sync(quiet = true) {
   renderSelect();
   renderResults();
   clearTimeout(pollTimer);
-  if (pod.running) pollTimer = setTimeout(() => { if (!document.hidden) sync(); else pollTimer = setTimeout(sync, 15000); }, 15000);
+  const f = pod.finish;
+  if (pod.running || f.busy || (f.mode === "download-stop" && f.armed && !stopped)) pollTimer = setTimeout(() => { if (!document.hidden) sync(); else pollTimer = setTimeout(sync, 15000); }, 15000);
 }
 
 // ------------------------------------------------------------------------------------- results tab
@@ -545,6 +624,7 @@ function plot(series) {
     const s = await api("/api/state");
     codes = s.codes; jobs = s.jobs;
     $("btn-forget").hidden = !s.unlocked;
+    renderFinish(s.finish);
     fillConfig(s.config);
     recall(); renderSelect(); renderTask(s.task);
     if (s.task.running) watchTask();

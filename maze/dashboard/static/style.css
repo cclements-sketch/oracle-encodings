@@ -96,6 +96,11 @@ input[type="text"], input[type="password"] { font-family: var(--mono); font-size
 input:focus-visible, select:focus-visible, button:focus-visible, summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .check { display: flex; gap: 8px; align-items: baseline; margin-top: 14px; cursor: pointer; }
 .check.inline { margin: 0 0 7px; }
+.check.first { margin-top: 0; }
+.wandb-fetch { border-top: 1px solid var(--border); margin-top: 18px; padding-top: 14px; }
+.wandb-fetch h3 { margin-bottom: 4px; }
+p.msg { margin: 10px 0 0; }
+.check + .check { margin-top: 8px; }
 .actions { display: flex; align-items: center; gap: 12px; margin-top: 16px; flex-wrap: wrap; }
 button {
   font: inherit; font-weight: 550; color: var(--text); background: var(--surface);

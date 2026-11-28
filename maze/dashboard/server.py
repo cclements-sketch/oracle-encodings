@@ -34,11 +34,12 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import tempfile
 import threading
 import time
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 HERE = Path(__file__).resolve().parent
 MAZE_ROOT = HERE.parent
@@ -49,7 +50,13 @@ RESULTS = LOCAL / "results"
 POD_CFG = LOCAL / "pod.json"
 KNOWN_HOSTS = LOCAL / "known_hosts"     # private to the dashboard; wiped when the pod address changes
 
+AUTO_CFG = LOCAL / "auto.json"          # "when the runs finish" settings
+
 REMOTE_DASH = "/workspace/dash"
+# "Set up pod" completed.  Kept on the container disk on purpose: stopping a pod wipes that disk (and with
+# it the pip packages and tmux that setup installed) while /workspace survives, so a restarted pod must
+# read as "not set up".
+SETUP_MARK = "/root/.maze-dashboard-setup-ok"
 REMOTE_POD = "/workspace/maze/dashboard/pod"
 ACTIVE = ("testing", "dataset", "training", "evaluating")
 JOB_RE = re.compile(r"^g(\d+)-s(\d+)-n(\d+)-e(\d+)-(?:base|([a-z0-9]+)-(fixed|trainable)-(ae|oe))$")
@@ -398,7 +405,7 @@ def setup_pod(wandb_key: str):
         "command -v flock >/dev/null || (apt-get install -y -qq util-linux >/dev/null); "
         "cd /workspace && python -c \"import maze._pathsetup, maze.core.train, torch; "
         "print('     torch', torch.__version__, '|', torch.cuda.get_device_name(0))\"; "
-        f"mkdir -p {REMOTE_DASH}/runs; date > {REMOTE_DASH}/SETUP_OK; echo '     nproc' $(nproc)",
+        f"mkdir -p {REMOTE_DASH}/runs; date > {SETUP_MARK}; echo '     nproc' $(nproc)",
         timeout=2400)
     TASK.log("pod setup complete")
 
@@ -489,8 +496,12 @@ def sync() -> dict:
     for job_id, j in cached_results().items():
         if job_id not in jobs and (v := view(job_id, j, False)):
             jobs[job_id] = v
+    if rep and (rep.get("running") or rep.get("queue")):
+        FINISHER.arm()      # runs are under way: "when the runs finish" now has something to wait for
     rep = rep or {}
     return {"reachable": reachable, "error": error, "setup": rep.get("setup", False), "jobs": jobs,
+            "finish": FINISHER.snapshot(), "wandb_key": bool(rep.get("wandb_key")),
+            "uploaded": rep.get("uploaded", []), "pod_conf": rep.get("finish_conf", []),
             "queue": rep.get("queue", []), "current": rep.get("current"), "running": rep.get("running", False),
             "stalled": bool(rep.get("queue")) and not rep.get("running", False),
             "status": rep.get("status", []), "gpu": rep.get("gpu", ""), "time": time.strftime("%H:%M:%S")}
@@ -535,6 +546,10 @@ def launch(body: dict) -> dict:
     rep = pod_report()
     if not rep["setup"]:
         raise RuntimeError("The pod is not set up yet. Run 'Set up pod' on the Pod tab first.")
+    if FINISHER.snapshot()["mode"] == "upload-terminate" and not rep.get("wandb_key"):
+        raise RuntimeError("'Upload to W&B, then terminate' is selected, but this pod has no W&B key. "
+                           "Run 'Set up pod' with your key, or change the setting on the Runs tab.")
+    FINISHER.push()     # a fresh pod has not been told what to do when the runs finish
     busy = set(rep["queue"])
     saved = {k for k, j in cached_results().items() if j.get("state") == "done"}   # finished on an earlier pod
     queued, skipped = [], []
@@ -552,6 +567,7 @@ def launch(body: dict) -> dict:
         rc, out = ssh(cmd, stdin=("\n".join(queued) + "\n").encode(), timeout=60)
         if rc != 0:
             raise RuntimeError("could not queue the jobs: " + out.strip()[-300:])
+        FINISHER.arm()
     return {"queued": [q.split()[0] for q in queued], "skipped": skipped}
 
 
@@ -573,9 +589,334 @@ def resume() -> dict:
     return {"resumed": True}
 
 
+# ---------------------------------------------------------------------------------------------
+# when the runs finish: copy the run folders to Downloads, then stop the pod
+# ---------------------------------------------------------------------------------------------
+def downloads_dir() -> Path:
+    """This user's Downloads folder (on Windows asked from the registry, because it can be relocated)."""
+    if os.name == "nt":
+        try:
+            import winreg
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER,
+                                r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders") as key:
+                value = winreg.QueryValueEx(key, "{374DE290-123F-4565-9164-39C4925E467B}")[0]
+            return Path(os.path.expandvars(value))
+        except OSError:
+            pass
+    return Path.home() / "Downloads"
+
+
+def save_dir() -> Path:
+    return downloads_dir() / "maze-runs"
+
+
+def download_runs(models: bool, note) -> list[str]:
+    """Copy every finished (done or failed) run folder from the pod to Downloads/maze-runs/<run id>/.
+    A run already saved in its finished state is skipped.  -> the run ids copied."""
+    rep = pod_report()
+    dest = save_dir()
+    wanted = []
+    for job_id, j in sorted(rep["jobs"].items()):
+        state = j.get("state", "")
+        if parse_job(job_id) is None or not (state == "done" or state.startswith("failed")):
+            continue
+        try:
+            mark = json.loads((dest / job_id / "DOWNLOADED.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            mark = {}
+        if mark.get("state") == "done" and state == "done" and (mark.get("models") or not models):
+            continue
+        wanted.append((job_id, state))
+    if not wanted:
+        note("nothing new to save")
+        return []
+    ids = [w[0] for w in wanted]
+    skip = "" if models else "--exclude='*.pt' --exclude='*.zanj' "
+    cmd = f"cd {REMOTE_DASH}/runs && tar -cf - {skip}-- " + " ".join(shlex.quote(i) for i in ids)
+    dest.mkdir(parents=True, exist_ok=True)
+    n_files = n_bytes = 0
+    with tempfile.TemporaryFile() as err:
+        p = subprocess.Popen(ssh_argv(load_cfg(), cmd), stdout=subprocess.PIPE, stderr=err,
+                             stdin=subprocess.DEVNULL, env=ssh_env(), **detached())
+        try:
+            with tarfile.open(fileobj=p.stdout, mode="r|") as tar:
+                for m in tar:
+                    parts = PurePosixPath(m.name).parts
+                    # only plain files and folders, only inside the run folders that were asked for
+                    if not parts or parts[0] not in ids or ".." in parts or m.name.startswith("/"):
+                        continue
+                    target = dest.joinpath(*parts)
+                    if m.isdir():
+                        target.mkdir(parents=True, exist_ok=True)
+                    elif m.isfile():
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        with tar.extractfile(m) as src, open(target, "wb") as out:
+                            shutil.copyfileobj(src, out, 1 << 20)
+                        n_files += 1
+                        n_bytes += m.size
+                        note(f"saving {parts[0]} ({n_files} files, {n_bytes / 1e6:.0f} MB)")
+        except tarfile.TarError:
+            pass    # an empty or cut-off stream: the exit code and stderr below say why
+        finally:
+            p.stdout.close()
+            rc = p.wait()
+        err.seek(0)
+        text = err.read().decode("utf-8", "replace").strip()
+    if rc != 0:
+        check_auth(rc, text)
+        raise RuntimeError(text.splitlines()[-1] if text else f"copy failed (exit code {rc})")
+    for job_id, state in wanted:    # written last: a copy that was cut off is not marked as saved
+        (dest / job_id / "DOWNLOADED.json").write_text(json.dumps(
+            {"state": state, "models": models, "time": time.strftime("%Y-%m-%d %H:%M:%S")}), encoding="utf-8")
+    return ids
+
+
+# Runs ON the pod.  RunPod puts the pod's id and a key limited to that pod in the container's environment;
+# an ssh session does not always inherit them, so they are read from /etc/rp_environment or from process 1.
+# Both runpodctl spellings are tried (`pod stop` is the current one, `stop pod` the older one).
+# Stop only -- never terminate/delete: a stopped pod keeps /workspace.
+STOP_POD = (
+    "[ -f /etc/rp_environment ] && . /etc/rp_environment 2>/dev/null; "
+    "if [ -z \"$RUNPOD_POD_ID\" ] && [ -r /proc/1/environ ]; then while IFS= read -r -d '' kv; do "
+    "case \"$kv\" in RUNPOD_POD_ID=*|RUNPOD_API_KEY=*) export \"$kv\";; esac; done < /proc/1/environ; fi; "
+    "[ -n \"$RUNPOD_POD_ID\" ] || { echo 'RUNPOD_POD_ID is not set here, so the pod cannot stop itself'; exit 3; }; "
+    "command -v runpodctl >/dev/null || { echo 'runpodctl is not installed on this pod'; exit 4; }; "
+    "sync; echo \"stopping pod $RUNPOD_POD_ID\"; "
+    "runpodctl pod stop \"$RUNPOD_POD_ID\" 2>&1 || runpodctl stop pod \"$RUNPOD_POD_ID\" 2>&1"
+)
+
+
+def stop_pod(note):
+    """Ask RunPod to stop this pod, then wait until it really stops answering."""
+    note("asking RunPod to stop the pod")
+    rc, out = ssh(STOP_POD, timeout=90)
+    said = out.strip().splitlines()
+    if rc in (3, 4):
+        raise RuntimeError(said[-1])
+    for _ in range(12):     # up to ~2 minutes for the container to go away
+        time.sleep(10)
+        try:
+            alive = ssh("true", timeout=15)[0] == 0
+        except RuntimeError:
+            alive = False
+        if not alive:
+            return
+        note("waiting for the pod to stop")
+    raise RuntimeError("the pod is still running after the stop request"
+                       + (f" (runpodctl said: {said[-1]})" if said else ""))
+
+
+class Finisher:
+    """Holds the "when the runs finish" setting, and does the work in a background thread.
+
+    mode     "none"              nothing happens when the runs finish
+             "download-stop"     this server copies the run folders to Downloads, then stops the pod
+                                 (needs this computer on: watch() below)
+             "upload-terminate"  the POD uploads the run folders to Weights & Biases, checks them, and
+                                 terminates itself (pod/finish.sh; works with this computer off)
+    models   also save model files (*.pt, *.zanj)
+    train_online  let the trainer log to W&B live as well (worker.sh)
+    armed    runs were started (or seen running) since the last finish.  Only an armed finisher acts, so
+             switching "download-stop" on while the pod sits idle does not stop it straight away.
+    The pod needs to know the mode too: push() writes it to /workspace/dash/finish.conf.
+    """
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.mode, self.armed, self.models, self.train_online = "none", False, True, False
+        self.busy, self.phase, self.message = False, "idle", ""
+        try:
+            saved = json.loads(AUTO_CFG.read_text(encoding="utf-8"))
+            mode = saved.get("mode") or ("download-stop" if saved.get("enabled") else "none")
+            self.mode = mode if mode in FINISH_MODES else "none"
+            self.armed, self.models = bool(saved.get("armed")), bool(saved.get("models", True))
+            self.train_online = bool(saved.get("train_online"))
+        except (OSError, ValueError):
+            pass
+
+    def save(self):
+        LOCAL.mkdir(exist_ok=True)
+        AUTO_CFG.write_text(json.dumps({"mode": self.mode, "armed": self.armed, "models": self.models,
+                                        "train_online": self.train_online}), encoding="utf-8")
+
+    def conf(self) -> bytes:
+        """finish.conf for the pod (sourced by pod/finish.sh and pod/worker.sh)."""
+        with self.lock:
+            return (f"MODE={self.mode}\nMODELS={int(self.models)}\n"
+                    f"TRAIN_ONLINE={int(self.train_online)}\n").encode()
+
+    def push(self):
+        """Tell the pod.  Raises RuntimeError if the pod cannot be reached."""
+        rc, out = ssh(f"mkdir -p {REMOTE_DASH} && cat > {REMOTE_DASH}/finish.conf", stdin=self.conf(), timeout=40)
+        if rc != 0:
+            raise RuntimeError("could not send the setting to the pod: " + (out.strip()[-200:] or "ssh failed"))
+
+    def configure(self, mode: str, models: bool, train_online: bool, armed: bool | None = None):
+        with self.lock:
+            self.mode, self.models, self.train_online = mode, models, train_online
+            if armed is not None:
+                self.armed = armed
+            if not self.busy:
+                self.phase, self.message = "idle", ""
+            self.save()
+
+    def arm(self):
+        with self.lock:
+            if not self.armed:
+                self.armed = True
+                self.save()
+
+    def snapshot(self) -> dict:
+        with self.lock:
+            return {"mode": self.mode, "armed": self.armed, "models": self.models, "busy": self.busy,
+                    "train_online": self.train_online,
+                    "phase": self.phase, "message": self.message, "dir": str(save_dir())}
+
+    def note(self, message: str, phase: str | None = None):
+        with self.lock:
+            self.message = message
+            if phase:
+                self.phase = phase
+
+    def start(self, download: bool, stop: bool) -> bool:
+        with self.lock:
+            if self.busy:
+                return False
+            self.busy = True
+        threading.Thread(target=self.run, args=(download, stop), daemon=True).start()
+        return True
+
+    def run(self, download: bool, stop: bool):
+        now = lambda: time.strftime("%H:%M")
+        saved, problems = "", []
+        try:
+            if download:
+                self.note("checking what to save", "saving")
+                try:
+                    sync()      # refreshes local/results, so the Results tab has the final scores too
+                    ids = download_runs(self.models, self.note)
+                    saved = (f"Saved {len(ids)} run{'' if len(ids) == 1 else 's'} to {save_dir()} at {now()}."
+                             if ids else f"Results were already saved in {save_dir()}.")
+                except RuntimeError as e:
+                    problems.append(f"Saving failed: {e}")
+            if stop:
+                # The pod is stopped even if saving failed: a stopped pod keeps /workspace, so nothing is
+                # lost, while leaving it running keeps costing money.
+                self.note("stopping the pod", "stopping")
+                try:
+                    stop_pod(self.note)
+                    saved += f" Pod stopped at {now()}."
+                    if problems:
+                        problems.append("The run folders are still on the stopped pod's /workspace.")
+                except RuntimeError as e:
+                    problems.append(f"The pod was NOT stopped: {e}. Stop it in the RunPod console.")
+        finally:
+            with self.lock:
+                self.busy = False
+                self.phase = "error" if problems else ("stopped" if stop else "saved")
+                self.message = " ".join([saved.strip()] + problems).strip()
+                if stop:
+                    self.armed = False
+                    self.save()
+
+    def watch(self):
+        """Background loop: once the armed queue has drained, save and stop.  Runs without the page open."""
+        while True:
+            time.sleep(20)
+            with self.lock:
+                due = self.mode == "download-stop" and self.armed and not self.busy
+            if not due or not load_cfg().get("host"):
+                continue
+            try:
+                rep = pod_report()
+            except PassphraseNeeded:
+                self.note("Waiting: the ssh key is locked. Open the dashboard and enter the passphrase.", "waiting")
+                continue
+            except RuntimeError as e:
+                self.note(f"Waiting: could not reach the pod ({e}).", "waiting")
+                continue
+            active = any(j.get("state") in ACTIVE for j in rep["jobs"].values())
+            if rep.get("running") or rep.get("queue") or active:
+                self.note("Waiting for the runs to finish.", "waiting")
+                continue
+            self.start(download=True, stop=True)
+
+
+FINISH_MODES = ("none", "download-stop", "upload-terminate")
+FINISHER = Finisher()
+WANDB_KEY: dict = {"value": None}       # memory only; used to fetch results back from W&B
+
+
+def import_saved_runs(dest: Path) -> list[str]:
+    """Make the Results tab aware of run folders saved under `dest` (Downloads/maze-runs): build the
+    score cache (local/results/<id>.json) from each folder's eval/metrics.json and train_loss.csv."""
+    done = []
+    for d in sorted(dest.glob("*")):
+        if not d.is_dir() or parse_job(d.name) is None:
+            continue
+        metrics = sorted(d.glob("run/*/eval/metrics.json"))
+        if not metrics:
+            continue
+        try:
+            rows = json.loads(metrics[0].read_text(encoding="utf-8"))["rows"]
+            rows = [{k: (None if isinstance(v, float) and v != v else v) for k, v in r.items()} for r in rows]
+            n_steps = None
+            loss = metrics[0].parent.parent / "train_loss.csv"
+            if loss.exists():
+                lines = loss.read_text(encoding="utf-8").strip().splitlines()
+                last = lines[-1].split(",")[0] if lines else ""
+                n_steps = int(last) + 1 if last.isdigit() else None
+            state = (d / "state").read_text(encoding="utf-8").strip() if (d / "state").exists() else "done"
+        except (OSError, ValueError, KeyError):
+            continue
+        RESULTS.mkdir(parents=True, exist_ok=True)
+        (RESULTS / f"{d.name}.json").write_text(json.dumps(
+            {"state": state, "progress": "", "n_steps": n_steps, "rows": rows}), encoding="utf-8")
+        done.append(d.name)
+    return done
+
+
+def fetch_from_wandb():
+    """Background job: run fetch_wandb.py (needs `pip install wandb` here), then refresh the score cache."""
+    dest = save_dir()
+    env = os.environ.copy()
+    if WANDB_KEY["value"]:
+        env["WANDB_API_KEY"] = WANDB_KEY["value"]
+    env["WANDB_SILENT"] = "true"
+    FINISHER.note("asking Weights & Biases what is there", "saving")
+    problem, fetched = "", []
+    try:
+        p = subprocess.Popen([sys.executable, str(HERE / "fetch_wandb.py"), "--out", str(dest)], env=env,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL,
+                             text=True, **detached())
+        for line in p.stdout:
+            try:
+                msg = json.loads(line)
+            except ValueError:
+                continue
+            if "progress" in msg:
+                FINISHER.note(msg["progress"])
+            if "error" in msg:
+                problem = msg["error"]
+            if "done" in msg:
+                fetched = msg["done"]
+        err = p.stderr.read().strip().splitlines()
+        if p.wait() != 0 and not problem:
+            problem = "Fetching from W&B failed: " + (err[-1] if err else "unknown error")
+    except OSError as e:
+        problem = f"Could not start the fetch: {e}"
+    known = import_saved_runs(dest)
+    with FINISHER.lock:
+        FINISHER.busy = False
+        FINISHER.phase = "error" if problem else "saved"
+        FINISHER.message = problem or (
+            f"Fetched {len(fetched)} new run{'' if len(fetched) == 1 else 's'} from W&B into {dest} "
+            f"at {time.strftime('%H:%M')} ({len(known)} run{'' if len(known) == 1 else 's'} there with scores).")
+
+
 def test_connection() -> dict:
     rc, out = ssh("echo ok; hostname; nvidia-smi --query-gpu=name,memory.total --format=csv,noheader 2>&1 | head -4; "
-                  f"[ -f {REMOTE_DASH}/SETUP_OK ] && echo SETUP_OK || echo SETUP_MISSING", timeout=40)
+                  f"[ -f {SETUP_MARK} ] && echo SETUP_OK || echo SETUP_MISSING", timeout=40)
     lines = out.strip().splitlines()
     if rc != 0 or not lines or lines[0] != "ok":
         raise RuntimeError(lines[-1] if lines else f"ssh failed (exit code {rc})")
@@ -635,7 +976,7 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(data)
         elif path == "/api/state":
             self.send_json({"config": load_cfg(), "codes": discover_codes(), "task": TASK.snapshot(),
-                            "unlocked": PASSPHRASE["value"] is not None,
+                            "unlocked": PASSPHRASE["value"] is not None, "finish": FINISHER.snapshot(),
                             "jobs": {k: v for k, j in cached_results().items() if (v := view(k, j, False))}})
         elif path == "/api/task":
             self.send_json(TASK.snapshot())
@@ -675,6 +1016,8 @@ class Handler(BaseHTTPRequestHandler):
                 if key and not re.fullmatch(r"[A-Za-z0-9_-]{20,200}", key):
                     raise ValueError("That does not look like a W&B API key.")
                 ssh("true", timeout=40)     # a locked key is reported here, where the page can ask for it
+                if key:
+                    WANDB_KEY["value"] = key
                 if not TASK.start("Pod setup", setup_pod, key):
                     raise RuntimeError("Setup is already running.")
                 out = {"started": True}
@@ -686,6 +1029,51 @@ class Handler(BaseHTTPRequestHandler):
                 out = stop()
             elif path == "/api/resume":
                 out = resume()
+            elif path == "/api/finish":      # the "when the runs finish" setting
+                mode = body.get("mode")
+                if mode not in FINISH_MODES:
+                    raise ValueError("Unknown setting.")
+                before = FINISHER.snapshot()
+                armed = None
+                if mode == "download-stop" and before["mode"] != "download-stop":
+                    # switching on: wait for runs only if some are going right now, so that choosing this
+                    # on an idle pod does not stop it straight away
+                    try:
+                        rep = pod_report()
+                        armed = bool(rep.get("running") or rep.get("queue"))
+                    except PassphraseNeeded:
+                        raise
+                    except RuntimeError:
+                        armed = False
+                FINISHER.configure(mode, bool(body.get("models", True)), bool(body.get("train_online")), armed)
+                out = FINISHER.snapshot()
+                try:
+                    FINISHER.push()
+                    out["pushed"] = True
+                except PassphraseNeeded:
+                    raise
+                except RuntimeError as e:   # saved here; launch() sends it again before queueing anything
+                    out["pushed"], out["push_error"] = False, str(e)
+            elif path == "/api/wandb/fetch":  # {"key": optional}: copy what pods uploaded to W&B into Downloads
+                key = str(body.get("key", "")).strip()
+                if key:
+                    if not re.fullmatch(r"[A-Za-z0-9_-]{20,200}", key):
+                        raise ValueError("That does not look like a W&B API key.")
+                    WANDB_KEY["value"] = key
+                with FINISHER.lock:
+                    if FINISHER.busy:
+                        raise RuntimeError("Already saving or stopping.")
+                    FINISHER.busy = True
+                threading.Thread(target=fetch_from_wandb, daemon=True).start()
+                out = FINISHER.snapshot()
+            elif path == "/api/finish/now":  # {"stop": bool, "force": bool}: save now, optionally stop the pod
+                want_stop = bool(body.get("stop"))
+                rep = pod_report()           # also surfaces a locked key here, where the page can ask
+                if want_stop and not body.get("force") and (rep.get("running") or rep.get("queue")):
+                    raise ValueError("Runs are still going on the pod.")
+                if not FINISHER.start(download=True, stop=want_stop):
+                    raise RuntimeError("Already saving or stopping.")
+                out = FINISHER.snapshot()
             else:
                 return self.send_json({"error": "not found"}, 404)
             self.send_json(out)
@@ -701,6 +1089,7 @@ def main():
     ap.add_argument("--no-browser", action="store_true")
     args = ap.parse_args()
     httpd = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
+    threading.Thread(target=FINISHER.watch, daemon=True).start()
     url = f"http://127.0.0.1:{args.port}"
     print(f"maze dashboard: {url}   (Ctrl+C to stop)")
     if not args.no_browser:

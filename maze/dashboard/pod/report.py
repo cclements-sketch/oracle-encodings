@@ -4,11 +4,14 @@
   server.py runs this file on the pod by piping it to `python3 -` over ssh, so the pod always answers
   with the version in this checkout.  It must never raise: anything it cannot read is left out.
 
-  setup    has "Set up pod" completed on this pod (/workspace/dash/SETUP_OK)
+  setup    has "Set up pod" completed since this pod last started (marker on the container disk, which a
+           pod stop wipes together with the installed packages)
 
   jobs     {id: {state, progress "iter i/n loss=x", n_steps, rows}}   one per /workspace/dash/runs/<id>
            rows = eval_ckpts.py's metrics.json rows (written checkpoint by checkpoint, so partial while scoring)
            n_steps = training steps taken (lines of train_loss.csv): the x position of the final checkpoint
+  wandb_key   does the pod have a Weights & Biases key        finish_conf  the pod's finish.conf lines
+  uploaded    run ids already uploaded to W&B and verified (pod/upload.py)
   queue    job ids still waiting          current  id being worked on (or null)
   running  is the tmux session `dash` alive
   status   last lines of /workspace/dash/STATUS        gpu  nvidia-smi one-liner
@@ -93,7 +96,10 @@ def main():
         if j["state"] == "queued" and name not in queue and not running:
             j["state"] = "failed: cancelled before it started"
     print(json.dumps({
-        "setup": (ROOT / "SETUP_OK").exists(),
+        "setup": Path("/root/.maze-dashboard-setup-ok").exists(),
+        "wandb_key": (Path.home() / ".netrc").exists() and "api.wandb.ai" in tail(Path.home() / ".netrc"),
+        "finish_conf": tail(ROOT / "finish.conf", 300).split(),
+        "uploaded": sorted(d.name for d in (ROOT / "runs").glob("*") if (d / "UPLOADED.json").exists()),
         "jobs": jobs,
         "queue": queue,
         "current": cur.read_text().split()[0] if running and cur.exists() and cur.read_text().strip() else None,
