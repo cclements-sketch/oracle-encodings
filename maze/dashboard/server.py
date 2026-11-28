@@ -399,7 +399,11 @@ def setup_pod(wandb_key: str):
     stream(
         "set -e; cd /workspace/maze-transformer; "
         "pip install -q --break-system-packages -e . 2>&1 | grep -v -i 'warning\\|notice' | tail -2; "
-        "pip install -q --break-system-packages fire wandb zanj 2>&1 | grep -v -i 'warning\\|notice' | tail -1; "
+        "pip install -q --break-system-packages fire zanj 2>&1 | grep -v -i 'warning\\|notice' | tail -1; "
+        # maze-transformer's dependencies leave an old wandb in place, and old clients can no longer start
+        # a run against wandb.ai (wandb.init dies with CommError: 'NoneType' object has no attribute 'get').
+        "pip install -q --break-system-packages -U 'wandb>=0.24.2' 2>&1 | grep -v -i 'warning\\|notice' | tail -1; "
+        "python -c \"import wandb; print('     wandb', wandb.__version__)\"; "
         + PYARROW_FIX +
         "command -v tmux >/dev/null || (apt-get update -qq && apt-get install -y -qq tmux >/dev/null); "
         "command -v flock >/dev/null || (apt-get install -y -qq util-linux >/dev/null); "
