@@ -157,8 +157,8 @@ def register(cls):
 
 
 def make_code(name: str, grid_n: int, start: str = "adjlist_end", **kw) -> GraftCode:
-    """name: edge | onion-checker | onion-full | vertex | degree | ego | manhattan | solpath | axdeg | axdeg1h
-    (see codes_*.py)."""
+    """name: edge | onion-checker | onion-full | vertex | degree | ego | manhattan | compass | solpath | axdeg
+    | axdeg1h (see codes_*.py)."""
     if name.startswith("onion-"):
         code = OnionCode(grid_n, layout=name.removeprefix("onion-"), **kw)
     else:
@@ -171,7 +171,7 @@ def make_code(name: str, grid_n: int, start: str = "adjlist_end", **kw) -> Graft
 
 def _import_codes():
     for mod in ("maze.core.codes_vertex", "maze.core.codes_ego", "maze.core.codes_axdeg", "maze.core.codes_manhattan",
-                "maze.core.codes_solpath"):
+                "maze.core.codes_solpath", "maze.core.codes_compass"):
         try:
             __import__(mod)
         except ImportError:

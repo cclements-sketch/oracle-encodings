@@ -31,6 +31,10 @@ Feature code (maze/core/onion.py), orthogonal to everything above:
   --inject-code vertex|degree|ego           maze/core/graft.py codes (dual-graph
                                             corner one-hots / degree-only control /
                                             egocentric, position-relative walls)
+  --inject-code compass                     maze/core/codes_compass.py: four
+                                            directions (N, S, E, W); adds the one
+                                            for the best next move towards the
+                                            goal, subtracts the other three
   --inject-code solpath                     maze/core/codes_solpath.py: marks the
                                             coordinate tokens on the solution path,
                                             rotated by their step along it (gives
@@ -83,7 +87,7 @@ from maze.core.graft import GraftInjector, make_code
 from maze.core.tl_bridge import ZanjExporter, save_torch_ckpt, tl_to_torch
 
 PRECISIONS = ("fp32-tf32", "bf16")
-GRAFT_CODES = ("vertex", "degree", "ego", "manhattan", "solpath", "axdeg", "axdeg1h", "edge-oe")  # edge-oe = EdgeCode through GraftInjector (for origin_end timing)  # GraftInjector codes; edge / onion-* keep their legacy injectors
+GRAFT_CODES = ("vertex", "degree", "ego", "manhattan", "compass", "solpath", "axdeg", "axdeg1h", "edge-oe")  # edge-oe = EdgeCode through GraftInjector (for origin_end timing)  # GraftInjector codes; edge / onion-* keep their legacy injectors
 
 
 def _autocast(precision: str, device: torch.device):
@@ -125,7 +129,7 @@ def main(
     ckpt_early: str = "",            # extra early checkpoint steps, e.g. "0,25,50,100,200,400,800"
     zanj_final: bool = True,         # export model.final.zanj even when save_zanj is False
     loss_csv: bool = True,           # write every step's loss to <run>/train_loss.csv
-    inject_code: str = "edge",       # edge | onion-checker | onion-full | vertex | degree | ego | manhattan | solpath | axdeg | axdeg1h
+    inject_code: str = "edge",       # edge | onion-checker | onion-full | vertex | degree | ego | manhattan | compass | solpath | axdeg | axdeg1h
     onion_base: float = 2.0,
     inject_start: str = "adjlist_end",  # adjlist_end | origin_end (graft codes only; see maze/core/graft.py)
     epochs: int = 1,                 # passes over the pretok set (reshuffled each pass; step counter continues)
@@ -272,7 +276,7 @@ def main(
             id_to_coord = {i: (int(m.group(1)), int(m.group(2))) for t, i in vocab.items()
                            if (m := __import__("re").match(r"^\((\d+),(\d+)\)$", t))}
             cname = "edge" if inject_code in ("edge", "edge-oe") else inject_code
-            code = make_code(cname, grid_n, start=inject_start, **({"id_to_coord": id_to_coord} if cname in ("ego", "manhattan", "solpath") else {}))
+            code = make_code(cname, grid_n, start=inject_start, **({"id_to_coord": id_to_coord} if cname in ("ego", "manhattan", "compass", "solpath") else {}))
             injector = GraftInjector(
                 code, d_model, layer=inject_layer, trainable=(inject == "trainable"),
                 scale=inject_scale, seed=seed, norm_match=code.expected_sq_norm(),
