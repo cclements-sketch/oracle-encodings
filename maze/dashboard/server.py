@@ -453,16 +453,18 @@ def view(job_id: str, j: dict, on_pod: bool) -> dict | None:
 
 
 def pod_report() -> dict:
-    rc, out = ssh(f"[ -f {REMOTE_POD}/report.py ] && python3 {REMOTE_POD}/report.py || echo NOT_SET_UP", timeout=60)
-    if rc != 0:
-        raise RuntimeError(out.strip().splitlines()[-1] if out.strip() else f"ssh failed (exit code {rc})")
-    if "NOT_SET_UP" in out:
-        return {"setup": False, "jobs": {}, "queue": [], "current": None, "running": False, "status": [], "gpu": ""}
+    """Run pod/report.py on the pod (piped to `python3 -`, so nothing has to be installed there first)."""
+    rc, out = ssh("python3 -", stdin=(HERE / "pod" / "report.py").read_bytes(), timeout=60)
+    start = out.rfind("\n{") + 1 if not out.startswith("{") else 0
     try:
-        rep = json.loads(out[out.index("{"):])
+        rep = json.loads(out[start:]) if rc == 0 else None
     except ValueError:
-        raise RuntimeError("could not read the pod's report: " + out.strip()[-300:])
-    rep["setup"] = True
+        rep = None
+    if not isinstance(rep, dict):
+        lines = out.strip().splitlines()
+        if "Traceback" in out:      # the pod answered, the status script broke: say that, not "unreachable"
+            raise RuntimeError("the status script failed on the pod: " + (lines[-1] if lines else ""))
+        raise RuntimeError(lines[-1] if lines else f"ssh failed (exit code {rc})")
     return rep
 
 

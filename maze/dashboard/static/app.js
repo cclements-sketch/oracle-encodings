@@ -347,8 +347,8 @@ async function sync(quiet = true) {
   }
   jobs = pod.jobs;
   if (!pod.reachable) {
-    setPodState("bad", "Pod unreachable");
-    $("jobs-empty").textContent = "Pod unreachable: " + pod.error;
+    setPodState("bad", pod.error.startsWith("the status script") ? "Pod status unavailable" : "Pod unreachable");
+    $("jobs-empty").textContent = "Could not get the pod's status: " + pod.error;
   } else if (!pod.setup) {
     setPodState("ok", "Pod connected, not set up");
     $("jobs-empty").textContent = "The pod is not set up yet. Use the Pod tab first.";

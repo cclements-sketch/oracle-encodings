@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """POD-SIDE status report for the dashboard: one JSON object on stdout (standard library only).
 
-  python3 /workspace/maze/dashboard/pod/report.py
+  server.py runs this file on the pod by piping it to `python3 -` over ssh, so the pod always answers
+  with the version in this checkout.  It must never raise: anything it cannot read is left out.
+
+  setup    has "Set up pod" completed on this pod (/workspace/dash/SETUP_OK)
 
   jobs     {id: {state, progress "iter i/n loss=x", n_steps, rows}}   one per /workspace/dash/runs/<id>
            rows = eval_ckpts.py's metrics.json rows (written checkpoint by checkpoint, so partial while scoring)
@@ -47,16 +50,17 @@ def job(d):
         out["progress"] = hits[-1]
     for run in sorted((d / "run").glob("*/")):
         loss = run / "train_loss.csv"
-        if loss.exists():
-            last = tail(loss, 200).strip().splitlines()[-1].split(",")[0]
-            if last.isdigit():
-                out["n_steps"] = int(last) + 1
+        # the trainer buffers this file: it exists but is EMPTY for the first few hundred steps
+        lines = tail(loss, 200).strip().splitlines()
+        last = lines[-1].split(",")[0] if lines else ""
+        if last.isdigit():
+            out["n_steps"] = int(last) + 1
         m = run / "eval" / "metrics.json"
         if m.exists():
             try:
                 rows = json.loads(m.read_text())["rows"]
                 out["rows"] = [{k: clean(v) for k, v in r.items()} for r in rows]
-            except (ValueError, KeyError):
+            except (OSError, ValueError, KeyError, TypeError, AttributeError):
                 pass  # caught mid-write; the next poll gets it
     if out["state"] == "evaluating":
         out["progress"] = f"{len({r['iteration'] for r in out['rows']})} checkpoints scored"
@@ -67,7 +71,19 @@ def main():
     q = ROOT / "queue.txt"
     cur = ROOT / "current"
     running = subprocess.run("tmux has-session -t dash", shell=True, capture_output=True).returncode == 0
-    jobs = {d.name: job(d) for d in sorted((ROOT / "runs").glob("*")) if d.is_dir()}
+    jobs = {}
+    for d in sorted((ROOT / "runs").glob("*")):
+        if not d.is_dir():
+            continue
+        try:
+            jobs[d.name] = job(d)
+        except Exception as e:  # one unreadable run must not hide the others
+            jobs[d.name] = {"state": "queued", "progress": f"status unreadable ({type(e).__name__})",
+                            "n_steps": None, "rows": []}
+            try:
+                jobs[d.name]["state"] = (d / "state").read_text().strip() or "queued"
+            except OSError:
+                pass
     if not running:  # the session died under a job (pod restart, Stop): don't show it as still going
         for j in jobs.values():
             if j["state"] in ("testing", "dataset", "training", "evaluating"):
@@ -77,6 +93,7 @@ def main():
         if j["state"] == "queued" and name not in queue and not running:
             j["state"] = "failed: cancelled before it started"
     print(json.dumps({
+        "setup": (ROOT / "SETUP_OK").exists(),
         "jobs": jobs,
         "queue": queue,
         "current": cur.read_text().split()[0] if running and cur.exists() and cur.read_text().strip() else None,
