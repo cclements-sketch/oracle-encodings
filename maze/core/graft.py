@@ -12,7 +12,7 @@ Two kinds of code
            the code defines features() itself and a (init_state, step) pair so
            KV-cache decoders can extend it one token at a time, bit-identically.
 
-Every code must satisfy, and its tests must check:
+Every code (with the exception of Manhattan, Solpath, and Compass) must satisfy, and its tests must check:
   * decodable: at every active position the maze's 2n(n-1) free connections are
     recoverable from features[b, p] (plus, for dynamic codes, the tokens <= p);
   * step == features: for dynamic codes, init_state(prefix) followed by step() on
