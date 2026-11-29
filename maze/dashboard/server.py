@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Local dashboard for the graft-code experiments (maze/core/codes_*.py) on a RunPod pod.
+"""Local dashboard for the graft-code experiments (maze/core/codes_*.py) on up to five RunPod pods.
 
     python maze/dashboard/server.py            # then open http://127.0.0.1:8765
     python maze/dashboard/server.py --port 9000 --no-browser
@@ -9,12 +9,14 @@ OpenSSH client (`ssh`, built into Windows 10+).  The page (static/) talks to thi
 server talks to the pod over ssh.  It listens on 127.0.0.1 only.
 
 What it does
-  Pod tab          store the pod's ssh address (local/pod.json, git-ignored), test it, and set the pod up:
-                   ship maze/core + the evaluator + pod/ scripts, install maze-transformer, tmux.
+  Pod tab          store the ssh address of up to MAX_PODS pods (local/pods.json, git-ignored), test them,
+                   and set them up: ship maze/core + the evaluator + pod/ scripts, install maze-transformer, tmux.
   Experiments tab  every graft code registered in maze/core/codes_*.py is one experiment.  Launching one
                    queues two training runs on the pod -- the grafted model and the ungrafted baseline with
                    the same grid / seed / data / epochs (the baseline is trained once and shared) -- each
-                   followed by maze/paper/curves/eval_ckpts.py over its checkpoints.
+                   followed by maze/paper/curves/eval_ckpts.py over its checkpoints.  The runs are spread over
+                   the pods that are set up: one run per pod, and only when there are more runs than pods does a
+                   pod get a second one (launch()).  Each pod works through its own queue, one run at a time.
   Results tab      solve rate (eval_ckpts "solved", true world) against training step, grafted vs ungrafted.
                    Results are cached under local/results/ so the tab still works once the pod is gone.
 
@@ -47,8 +49,10 @@ REPO_ROOT = MAZE_ROOT.parent
 STATIC = HERE / "static"
 LOCAL = HERE / "local"                  # git-ignored: pod address, cached results
 RESULTS = LOCAL / "results"
-POD_CFG = LOCAL / "pod.json"
-KNOWN_HOSTS = LOCAL / "known_hosts"     # private to the dashboard; wiped when the pod address changes
+POD_CFG = LOCAL / "pod.json"            # the single pod of earlier versions: read once, as pod 1
+PODS_CFG = LOCAL / "pods.json"          # the pod slots
+MAX_PODS = 5
+KNOWN_HOSTS = LOCAL / "known_hosts"     # private to the dashboard; wiped when a pod address changes
 
 AUTO_CFG = LOCAL / "auto.json"          # "when the runs finish" settings
 
@@ -59,7 +63,8 @@ REMOTE_DASH = "/workspace/dash"
 SETUP_MARK = "/root/.maze-dashboard-setup-ok"
 REMOTE_POD = "/workspace/maze/dashboard/pod"
 ACTIVE = ("testing", "dataset", "training", "evaluating")
-JOB_RE = re.compile(r"^g(\d+)-s(\d+)-n(\d+)-e(\d+)-(?:base|([a-z0-9]+)-(fixed|trainable)-(ae|oe))$")
+JOB_RE = re.compile(r"^g(\d+)-s(\d+)-n(\d+)-e(\d+)-(?:base|([a-z0-9]+)-(fixed|trainable)-(ae|oe|as))$")
+START_SHORT = {"adjlist_start": "as", "adjlist_end": "ae", "origin_end": "oe"}     # graft.py START_RULES -> run-id suffix
 TEXT_SUFFIXES = {".py", ".sh", ".md", ".txt", ".json", ".toml", ".cfg", ".yaml", ".yml", ".lock", ".ini"}
 
 
@@ -68,7 +73,10 @@ TEXT_SUFFIXES = {".py", ".sh", ".md", ".txt", ".json", ".toml", ".cfg", ".yaml",
 # ---------------------------------------------------------------------------------------------
 def discover_codes() -> list[dict]:
     """One entry per @register class in maze/core/codes_*.py (read with ast: no torch needed here).
-    `wired` says whether maze/core/train.py accepts the name as --inject_code."""
+    `wired` says whether maze/core/train.py accepts the name as --inject_code.
+    `starts` lists the start rules the code can be run with, as run-id suffixes, the default first:
+    ["ae", "oe"], unless the class sets `start_rules` itself (solpath: ["as"]).  They fill the code's
+    "Graft starts at" dropdown."""
     train_src = (MAZE_ROOT / "core" / "train.py").read_text(encoding="utf-8")
     m = re.search(r"^GRAFT_CODES\s*=\s*\(([^)]*)\)", train_src, re.M)
     wired = set(re.findall(r"[\"']([\w-]+)[\"']", m.group(1))) if m else set()
@@ -81,12 +89,17 @@ def discover_codes() -> list[dict]:
                 continue
             if not any(getattr(d, "id", getattr(d, "attr", None)) == "register" for d in node.decorator_list):
                 continue
-            name = None
+            name, starts = None, ["ae", "oe"]
             for stmt in node.body:
                 if (isinstance(stmt, ast.Assign) and len(stmt.targets) == 1
                         and getattr(stmt.targets[0], "id", None) == "name"
                         and isinstance(stmt.value, ast.Constant)):
                     name = str(stmt.value.value)
+                if (isinstance(stmt, ast.Assign) and len(stmt.targets) == 1
+                        and getattr(stmt.targets[0], "id", None) == "start_rules"
+                        and isinstance(stmt.value, ast.Tuple) and stmt.value.elts
+                        and all(isinstance(e, ast.Constant) and e.value in START_SHORT for e in stmt.value.elts)):
+                    starts = [START_SHORT[e.value] for e in stmt.value.elts]
             if not name or not re.fullmatch(r"[a-z0-9]+", name):
                 continue
             doc = re.split(r"(?<=\.)\s", " ".join((ast.get_docstring(node) or "").split()), maxsplit=1)[0]  # first sentence
@@ -94,7 +107,7 @@ def discover_codes() -> list[dict]:
                 "name": name, "cls": node.name, "file": f"maze/core/{path.name}",
                 "summary": doc or (module_doc[0] if module_doc else ""),
                 "module_summary": module_doc[0] if module_doc else "",
-                "wired": name in wired,
+                "wired": name in wired, "starts": starts,
             })
     for c in out:   # a file with a single code describes it best in its module docstring's first line
         if c["module_summary"] and sum(o["file"] == c["file"] for o in out) == 1:
@@ -105,11 +118,71 @@ def discover_codes() -> list[dict]:
 # ---------------------------------------------------------------------------------------------
 # pod address + ssh
 # ---------------------------------------------------------------------------------------------
-def load_cfg() -> dict:
+EMPTY_POD = {"host": "", "port": "", "user": "root", "key": ""}
+
+
+def load_pods() -> list[dict]:
+    """The pod slots: always MAX_PODS entries, pod i of the page is entry i.  An unused slot has no host."""
     try:
-        return json.loads(POD_CFG.read_text(encoding="utf-8"))
+        saved = json.loads(PODS_CFG.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return {"host": "", "port": "", "user": "root", "key": ""}
+        try:
+            saved = [json.loads(POD_CFG.read_text(encoding="utf-8"))]
+        except (OSError, ValueError):
+            saved = []
+    pods = [{k: str(p.get(k, v)) for k, v in EMPTY_POD.items()} if isinstance(p, dict) else dict(EMPTY_POD)
+            for p in (saved if isinstance(saved, list) else [])][:MAX_PODS]
+    return pods + [dict(EMPTY_POD) for _ in range(MAX_PODS - len(pods))]
+
+
+def save_pods(pods: list[dict]):
+    LOCAL.mkdir(exist_ok=True)
+    PODS_CFG.write_text(json.dumps(pods, indent=1), encoding="utf-8")
+
+
+def load_cfg(pod: int) -> dict:
+    return load_pods()[pod]
+
+
+def configured() -> list[int]:
+    """Indices of the slots that hold a pod address."""
+    return [i for i, p in enumerate(load_pods()) if p["host"]]
+
+
+def pod_name(pod: int) -> str:
+    return f"pod {pod + 1}"
+
+
+def names(pods) -> str:
+    return ", ".join(pod_name(i) for i in sorted(pods))
+
+
+def pod_index(value) -> int:
+    """A slot number sent by the page."""
+    if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value < MAX_PODS:
+        raise ValueError(f"Pick one of the {MAX_PODS} pod slots.")
+    return value
+
+
+def in_parallel(fn, pods) -> dict:
+    """{pod: fn(pod) or the RuntimeError it raised}, all pods at once (each call is one ssh round trip)."""
+    out = {}
+
+    def one(i):
+        try:
+            out[i] = fn(i)
+        except RuntimeError as e:
+            out[i] = e
+
+    threads = [threading.Thread(target=one, args=(i,), daemon=True) for i in pods]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    for e in out.values():      # a locked key stops everything: the page asks for the passphrase and retries
+        if isinstance(e, PassphraseNeeded):
+            raise e
+    return out
 
 
 def clean_cfg(d: dict) -> dict:
@@ -127,10 +200,26 @@ def clean_cfg(d: dict) -> dict:
 
 
 class PassphraseNeeded(RuntimeError):
-    """The ssh key is locked: the page answers this by asking for the passphrase and retrying."""
+    """A pod's ssh key is locked: the page answers this by asking for that pod's passphrase and retrying."""
+
+    def __init__(self, message: str, pod: int):
+        super().__init__(f"{pod_name(pod).capitalize()}: {message}")
+        self.pod = pod
 
 
-PASSPHRASE: dict = {"value": None}      # memory only: asked again after the server restarts
+PASSPHRASES: dict[int, str] = {}        # pod slot -> its key's passphrase.  Memory only: asked again after the server restarts
+
+
+def passphrase(pod: int) -> str | None:
+    """The passphrase to offer for this pod's key: the one entered for this pod, else the one entered for
+    another pod that uses the same key file (one file has one passphrase), else None."""
+    if pod in PASSPHRASES:
+        return PASSPHRASES[pod]
+    pods = load_pods()
+    for other, value in sorted(PASSPHRASES.items()):
+        if pods[other]["host"] and pods[other]["key"] == pods[pod]["key"]:
+            return value
+    return None
 
 
 def key_files(cfg: dict) -> list[Path]:
@@ -159,10 +248,11 @@ def detached() -> dict:
     return {"start_new_session": True}
 
 
-def ssh_env() -> dict:
-    """Environment for one ssh call.  With a passphrase in memory, ssh is pointed at askpass.py."""
+def ssh_env(pod: int) -> dict:
+    """Environment for one ssh call to a pod.  With a passphrase for it in memory, ssh is pointed at askpass.py."""
     env = os.environ.copy()
-    if PASSPHRASE["value"] is None:
+    secret = passphrase(pod)
+    if secret is None:
         return env
     LOCAL.mkdir(exist_ok=True)
     helper = HERE / "askpass.py"
@@ -175,34 +265,34 @@ def ssh_env() -> dict:
     if not wrapper.exists() or wrapper.read_text(encoding="utf-8") != text:
         wrapper.write_text(text, encoding="utf-8", newline="")
         wrapper.chmod(0o700)
-    env.update(SSH_ASKPASS=str(wrapper), SSH_ASKPASS_REQUIRE="force", MAZE_DASH_PASSPHRASE=PASSPHRASE["value"])
+    env.update(SSH_ASKPASS=str(wrapper), SSH_ASKPASS_REQUIRE="force", MAZE_DASH_PASSPHRASE=secret)
     env.setdefault("DISPLAY", "localhost:0")        # older ssh only uses SSH_ASKPASS when DISPLAY is set
     return env
 
 
-def check_auth(rc: int, text: str):
-    """Turn ssh's 'Permission denied' into PassphraseNeeded when a locked key is the likely reason."""
+def check_auth(rc: int, text: str, pod: int, cfg: dict, had_passphrase: bool):
+    """Turn ssh's 'Permission denied' into PassphraseNeeded when a locked key is the likely reason.
+    had_passphrase: was one offered on this call (the pod's own, or one borrowed through a shared key file)."""
     if rc != 255 or "Permission denied" not in text:
         return
-    cfg = load_cfg()
-    if PASSPHRASE["value"] is not None:
-        PASSPHRASE["value"] = None
-        raise PassphraseNeeded("That passphrase did not work (or the pod does not accept this key). Try again.")
+    if had_passphrase:
+        PASSPHRASES.pop(pod, None)      # only this pod's own entry: another pod's passphrase stays
+        raise PassphraseNeeded("That passphrase did not work (or the pod does not accept this key). Try again.", pod)
     locked = [p for p in key_files(cfg) if key_locked(p)]
     if locked:
-        raise PassphraseNeeded(f"The ssh key {locked[0]} is protected by a passphrase.")
+        raise PassphraseNeeded(f"The ssh key {locked[0]} is protected by a passphrase.", pod)
 
 
-def ssh_argv(cfg: dict, remote_cmd: str) -> list[str]:
+def ssh_argv(pod: int, cfg: dict, remote_cmd: str) -> list[str]:
     if not cfg.get("host"):
-        raise RuntimeError("No pod address yet. Fill in the Pod tab first.")
+        raise RuntimeError("This pod has no address yet. Fill it in on the Pod tab first.")
     if shutil.which("ssh") is None:
         raise RuntimeError("`ssh` was not found on PATH. Install the OpenSSH client "
                            "(Windows: Settings > Optional features > OpenSSH Client).")
     LOCAL.mkdir(exist_ok=True)
     # BatchMode stops ssh from asking anything; with a passphrase in memory it may ask (askpass.py answers),
     # but only once and never for a password
-    ask = (["-o", "BatchMode=yes"] if PASSPHRASE["value"] is None else
+    ask = (["-o", "BatchMode=yes"] if passphrase(pod) is None else
            ["-o", "BatchMode=no", "-o", "NumberOfPasswordPrompts=1", "-o", "PasswordAuthentication=no",
             "-o", "KbdInteractiveAuthentication=no"])
     argv = ["ssh", *ask, "-o", "ConnectTimeout=15", "-o", "StrictHostKeyChecking=no",
@@ -216,16 +306,18 @@ def ssh_argv(cfg: dict, remote_cmd: str) -> list[str]:
     return argv
 
 
-def ssh(remote_cmd: str, stdin: bytes | None = None, timeout: int = 60) -> tuple[int, str]:
-    """Run one command on the pod. -> (exit code, stdout + stderr)."""
+def ssh(pod: int, remote_cmd: str, stdin: bytes | None = None, timeout: int = 60) -> tuple[int, str]:
+    """Run one command on pod `pod` (slot index). -> (exit code, stdout + stderr)."""
+    cfg = load_cfg(pod)
+    had = passphrase(pod) is not None
     try:
-        p = subprocess.run(ssh_argv(load_cfg(), remote_cmd), input=stdin, timeout=timeout,
-                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=ssh_env(),
+        p = subprocess.run(ssh_argv(pod, cfg, remote_cmd), input=stdin, timeout=timeout,
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=ssh_env(pod),
                            stdin=None if stdin is not None else subprocess.DEVNULL, **detached())
     except subprocess.TimeoutExpired:
         return 124, f"ssh timed out after {timeout}s"
     text = p.stdout.decode("utf-8", "replace")
-    check_auth(p.returncode, text)
+    check_auth(p.returncode, text, pod, cfg, had)
     return p.returncode, text
 
 
@@ -269,11 +361,17 @@ class Task:
 TASK = Task()
 
 
-def stream(remote_cmd: str, stdin: bytes | None = None, timeout: int = 1800):
+def plog(pod: int, text: str):
+    """One pod's lines in the task log (several pods are set up at once, so each line says whose it is)."""
+    for line in text.rstrip("\n").splitlines() or [""]:
+        TASK.log(f"[{pod_name(pod)}] {line}")
+
+
+def stream(pod: int, remote_cmd: str, stdin: bytes | None = None, timeout: int = 1800):
     """Run on the pod, copying its output to the task log line by line; raise on a non-zero exit."""
-    p = subprocess.Popen(ssh_argv(load_cfg(), remote_cmd), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+    p = subprocess.Popen(ssh_argv(pod, load_cfg(pod), remote_cmd), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                          stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
-                         env=ssh_env(), **detached())
+                         env=ssh_env(pod), **detached())
     if stdin is not None:
         def feed():
             try:
@@ -286,7 +384,7 @@ def stream(remote_cmd: str, stdin: bytes | None = None, timeout: int = 1800):
     killer.start()
     try:
         for raw in p.stdout:
-            TASK.log(raw.decode("utf-8", "replace"))
+            plog(pod, raw.decode("utf-8", "replace"))
         rc = p.wait()
     finally:
         killer.cancel()
@@ -353,11 +451,11 @@ PYARROW_FIX = (
 )
 
 
-def setup_pod(wandb_key: str):
-    TASK.log("1/5  checking the connection")
-    stream("echo connected to $(hostname); nvidia-smi --query-gpu=name,memory.total --format=csv,noheader", timeout=60)
+def setup_pod(pod: int, wandb_key: str):
+    plog(pod, "1/5  checking the connection")
+    stream(pod, "echo connected to $(hostname); nvidia-smi --query-gpu=name,memory.total --format=csv,noheader", timeout=60)
 
-    TASK.log("2/5  shipping maze/core, the checkpoint evaluator and the pod scripts")
+    plog(pod, "2/5  shipping maze/core, the checkpoint evaluator and the pod scripts")
     code = pack([
         (MAZE_ROOT / "__init__.py", "maze/__init__.py"),
         (MAZE_ROOT / "_pathsetup.py", "maze/_pathsetup.py"),
@@ -365,38 +463,39 @@ def setup_pod(wandb_key: str):
         (MAZE_ROOT / "paper" / "curves" / "eval_ckpts.py", "maze/paper/curves/eval_ckpts.py"),
         (HERE / "pod", "maze/dashboard/pod"),
     ], skip_dirs={"__pycache__", "_ref"})
-    TASK.log(f"     {len(code) / 1024:.0f} KB")
-    stream(UNTAR, stdin=code, timeout=300)
+    plog(pod, f"     {len(code) / 1024:.0f} KB")
+    stream(pod, UNTAR, stdin=code, timeout=300)
 
-    TASK.log("3/5  maze-transformer")
+    plog(pod, "3/5  maze-transformer")
     mt = REPO_ROOT / "maze-transformer"
     if (mt / "pyproject.toml").exists():
-        TASK.log("     shipping this checkout's copy")
+        plog(pod, "     shipping this checkout's copy")
         blob = pack([(mt, "maze-transformer")],
                     skip_dirs={".git", "examples", "notebooks", "tests", "__pycache__", ".venv", "docs"})
-        TASK.log(f"     {len(blob) / 1e6:.1f} MB")
-        stream(UNTAR, stdin=blob, timeout=900)
+        plog(pod, f"     {len(blob) / 1e6:.1f} MB")
+        stream(pod, UNTAR, stdin=blob, timeout=900)
     else:
         url, sha = submodule_pin("maze-transformer")
         if not url:
             raise RuntimeError("maze-transformer is not checked out here and .gitmodules has no URL for it. "
                                "Run: git submodule update --init maze-transformer")
-        TASK.log(f"     submodule not checked out here; cloning {url} on the pod"
+        plog(pod, f"     submodule not checked out here; cloning {url} on the pod"
                  + (f" at {sha[:10]}" if sha else " (default branch: the pinned commit could not be read)"))
-        stream("set -e; cd /workspace; [ -d maze-transformer/.git ] || git clone -q %s maze-transformer; "
+        stream(pod, "set -e; cd /workspace; [ -d maze-transformer/.git ] || git clone -q %s maze-transformer; "
                "cd maze-transformer; %s git log -1 --format='     at %%h %%s'"
                % (shlex.quote(url), f"git fetch -q origin; git checkout -q {sha};" if sha else ""), timeout=600)
 
     if wandb_key:
-        TASK.log("4/5  writing the W&B key to the pod's ~/.netrc")
-        stream("read -r WKEY; touch ~/.netrc; chmod 600 ~/.netrc; "
+        plog(pod, "4/5  writing the W&B key to the pod's ~/.netrc")
+        stream(pod, "read -r WKEY; touch ~/.netrc; chmod 600 ~/.netrc; "
                "printf 'machine api.wandb.ai\\n  login user\\n  password %s\\n' \"$WKEY\" > ~/.netrc; echo '     ok'",
                stdin=(wandb_key + "\n").encode(), timeout=60)
     else:
-        TASK.log("4/5  no W&B key given: runs log offline unless the pod already has one in ~/.netrc")
+        plog(pod, "4/5  no W&B key given: runs log offline unless the pod already has one in ~/.netrc")
 
-    TASK.log("5/5  installing python packages and tmux (a few minutes on a fresh pod)")
+    plog(pod, "5/5  installing python packages and tmux (a few minutes on a fresh pod)")
     stream(
+        pod,
         "set -e; cd /workspace/maze-transformer; "
         "pip install -q --break-system-packages -e . 2>&1 | grep -v -i 'warning\\|notice' | tail -2; "
         "pip install -q --break-system-packages fire zanj 2>&1 | grep -v -i 'warning\\|notice' | tail -1; "
@@ -411,7 +510,28 @@ def setup_pod(wandb_key: str):
         "print('     torch', torch.__version__, '|', torch.cuda.get_device_name(0))\"; "
         f"mkdir -p {REMOTE_DASH}/runs; date > {SETUP_MARK}; echo '     nproc' $(nproc)",
         timeout=2400)
-    TASK.log("pod setup complete")
+    plog(pod, "pod setup complete")
+
+
+def setup_pods(pods: list[int], wandb_key: str):
+    """Set up several pods at once (the Task's function).  One pod failing does not stop the others."""
+    failed = []
+
+    def one(i):
+        try:
+            setup_pod(i, wandb_key)
+        except Exception as e:      # shown in the page's log
+            plog(i, f"FAILED: {e}")
+            failed.append(i)
+
+    threads = [threading.Thread(target=one, args=(i,), daemon=True) for i in pods]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    if failed:
+        raise RuntimeError(f"setup did not finish on {names(failed)} (see the lines above)")
+    TASK.log(f"setup complete on {names(pods)}")
 
 
 # ---------------------------------------------------------------------------------------------
@@ -460,12 +580,13 @@ def view(job_id: str, j: dict, on_pod: bool) -> dict | None:
     rows = j.get("rows", [])
     return {**meta, "state": j.get("state", "queued"), "progress": j.get("progress", ""),
             "n_steps": j.get("n_steps"), "on_pod": on_pod, "series": series(rows, j.get("n_steps")),
+            "dataset": str(j.get("dataset") or ""),
             "n_eval_mazes": next((r.get("n_mazes") for r in rows if r.get("world") == "true"), None)}
 
 
-def pod_report() -> dict:
+def pod_report(pod: int) -> dict:
     """Run pod/report.py on the pod (piped to `python3 -`, so nothing has to be installed there first)."""
-    rc, out = ssh("python3 -", stdin=(HERE / "pod" / "report.py").read_bytes(), timeout=60)
+    rc, out = ssh(pod, "python3 -", stdin=(HERE / "pod" / "report.py").read_bytes(), timeout=60)
     start = out.rfind("\n{") + 1 if not out.startswith("{") else 0
     try:
         rep = json.loads(out[start:]) if rc == 0 else None
@@ -479,36 +600,74 @@ def pod_report() -> dict:
     return rep
 
 
+def pod_reports(pods: list[int] | None = None) -> dict:
+    """{pod: its report, or the RuntimeError that kept us from getting one}; default: every pod with an address."""
+    return in_parallel(pod_report, configured() if pods is None else pods)
+
+
+def going(rep: dict) -> bool:
+    """Is this pod still working: a queue runner alive, runs waiting, or a run in an active state."""
+    return bool(rep.get("running") or rep.get("queue")
+                or any(j.get("state") in ACTIVE for j in rep.get("jobs", {}).values()))
+
+
+def dataset_check(jobs: dict) -> list[dict]:
+    """Did the runs that are compared with each other train on the same mazes?  One entry per training
+    setup (group) with at least one known dataset fingerprint (worker.sh writes it, report.py sends it):
+    {"group", "same", "sets": [{"sha", "runs": [{"id", "pod"}]}]}.  same = one fingerprint in the group."""
+    groups: dict = {}
+    for job_id, v in sorted(jobs.items()):
+        if v.get("dataset"):
+            groups.setdefault(v["group"], {}).setdefault(v["dataset"], []).append({"id": job_id, "pod": v.get("pod")})
+    return [{"group": g, "same": len(sets) == 1, "sets": [{"sha": sha, "runs": runs} for sha, runs in sorted(sets.items())]}
+            for g, sets in sorted(groups.items())]
+
+
+def job_rank(state: str) -> int:
+    """When two pods know the same run id, the lower rank is the one shown."""
+    return 0 if state in ACTIVE else 1 if state == "queued" else 2 if state == "done" else 3
+
+
 def sync() -> dict:
-    """Ask the pod where things stand, refresh the local result cache, return everything the page shows."""
-    reachable, error, rep = True, "", None
-    try:
-        rep = pod_report()
-    except PassphraseNeeded:
-        raise
-    except RuntimeError as e:
-        reachable, error = False, str(e)
-    jobs = {}
-    if rep:
+    """Ask every pod where things stand, refresh the local result cache, return everything the page shows.
+    `pods` has one entry per pod with an address; the top-level reachable / setup / running / queue / ...
+    are those entries taken together (any pod, or all the lists joined)."""
+    reps = pod_reports()
+    pods, jobs, raw = [], {}, {}
+    for i, rep in sorted(reps.items()):
+        ok = isinstance(rep, dict)
+        r = rep if ok else {}
+        if ok:
+            for job_id, j in r.get("jobs", {}).items():
+                v = view(job_id, j, True)
+                if v is None:
+                    continue
+                if job_id in jobs and job_rank(jobs[job_id]["state"]) <= job_rank(v["state"]):
+                    continue        # e.g. failed here earlier, queued again on another pod
+                jobs[job_id], raw[job_id] = {**v, "pod": i}, j
+            if r.get("running") or r.get("queue"):
+                FINISHER.arm(i)     # runs are under way: "when the runs finish" now has something to wait for
+        pods.append({"pod": i, "reachable": ok, "error": "" if ok else str(rep), "setup": bool(r.get("setup")),
+                     "wandb_key": bool(r.get("wandb_key")), "uploaded": r.get("uploaded", []),
+                     "pod_conf": r.get("finish_conf", []), "queue": r.get("queue", []),
+                     "current": r.get("current"), "running": bool(r.get("running")),
+                     "stalled": bool(r.get("queue")) and not r.get("running", False),
+                     "status": r.get("status", []), "gpu": r.get("gpu", "")})
+    if raw:
         RESULTS.mkdir(parents=True, exist_ok=True)
-        for job_id, j in rep["jobs"].items():
-            if parse_job(job_id) is None:
-                continue
-            if j.get("rows"):  # keep a local copy of anything scored, so results outlive the pod
-                (RESULTS / f"{job_id}.json").write_text(json.dumps(j), encoding="utf-8")
-            jobs[job_id] = view(job_id, j, True)
+    for job_id, j in raw.items():
+        if j.get("rows"):  # keep a local copy of anything scored, so results outlive the pod
+            (RESULTS / f"{job_id}.json").write_text(json.dumps(j), encoding="utf-8")
     for job_id, j in cached_results().items():
         if job_id not in jobs and (v := view(job_id, j, False)):
             jobs[job_id] = v
-    if rep and (rep.get("running") or rep.get("queue")):
-        FINISHER.arm()      # runs are under way: "when the runs finish" now has something to wait for
-    rep = rep or {}
-    return {"reachable": reachable, "error": error, "setup": rep.get("setup", False), "jobs": jobs,
-            "finish": FINISHER.snapshot(), "wandb_key": bool(rep.get("wandb_key")),
-            "uploaded": rep.get("uploaded", []), "pod_conf": rep.get("finish_conf", []),
-            "queue": rep.get("queue", []), "current": rep.get("current"), "running": rep.get("running", False),
-            "stalled": bool(rep.get("queue")) and not rep.get("running", False),
-            "status": rep.get("status", []), "gpu": rep.get("gpu", ""), "time": time.strftime("%H:%M:%S")}
+    up = [p for p in pods if p["reachable"]]
+    return {"pods": pods, "jobs": jobs, "finish": FINISHER.snapshot(), "datasets": dataset_check(jobs),
+            "reachable": bool(up), "error": "; ".join(f"{pod_name(p['pod'])}: {p['error']}" for p in pods if p["error"]),
+            "setup": any(p["setup"] for p in up), "wandb_key": bool(up) and all(p["wandb_key"] for p in up if p["setup"]),
+            "uploaded": sorted({u for p in up for u in p["uploaded"]}),
+            "queue": [q for p in up for q in p["queue"]], "running": any(p["running"] for p in up),
+            "stalled": any(p["stalled"] for p in up), "time": time.strftime("%H:%M:%S")}
 
 
 START_QUEUE = (f"tmux has-session -t dash 2>/dev/null || tmux new-session -d -s dash "
@@ -535,9 +694,11 @@ def launch(body: dict) -> dict:
 
     g, s, e = num("grid", 3, 20), num("seed", 0, 10 ** 6), num("epochs", 1, 100)
     n, ck = num("n_mazes", 1000, 20_000_000), num("ckpt_every", 1, 10 ** 6)
-    mode, start = body.get("mode"), body.get("start")
-    if mode not in ("fixed", "trainable") or start not in ("ae", "oe"):
-        raise ValueError("Pick a graft mode and an injection start.")
+    mode = body.get("mode")
+    if mode not in ("fixed", "trainable"):
+        raise ValueError("Pick a graft mode.")
+    starts = body.get("starts")             # {code: "ae" | "oe" | "as"}, one "Graft starts at" choice per code
+    starts = starts if isinstance(starts, dict) else {}
     if not codes and not body.get("baseline"):
         raise ValueError("Tick at least one experiment.")
 
@@ -545,52 +706,97 @@ def launch(body: dict) -> dict:
     wanted = []
     if body.get("baseline", True):
         wanted.append((f"{group}-base", "base", "none", "ae"))
-    wanted += [(f"{group}-{c}-{mode}-{start}", c, mode, start) for c in codes]
+    for c in codes:
+        st = starts.get(c, known[c]["starts"][0])
+        if st not in known[c]["starts"]:
+            raise ValueError(f"'{c}' cannot start at {st!r}; pick one of: {', '.join(known[c]['starts'])}.")
+        wanted.append((f"{group}-{c}-{mode}-{st}", c, mode, st))
 
-    rep = pod_report()
-    if not rep["setup"]:
-        raise RuntimeError("The pod is not set up yet. Run 'Set up pod' on the Pod tab first.")
-    if FINISHER.snapshot()["mode"] == "upload-terminate" and not rep.get("wandb_key"):
-        raise RuntimeError("'Upload to W&B, then terminate' is selected, but this pod has no W&B key. "
-                           "Run 'Set up pod' with your key, or change the setting on the Runs tab.")
-    FINISHER.push()     # a fresh pod has not been told what to do when the runs finish
-    busy = set(rep["queue"])
-    saved = {k for k, j in cached_results().items() if j.get("state") == "done"}   # finished on an earlier pod
-    queued, skipped = [], []
-    for job_id, code, m, st in wanted:
-        state = rep["jobs"].get(job_id, {}).get("state")
-        if job_id in busy or job_id in saved or state == "done" or state in ACTIVE:
-            skipped.append(job_id)
-        else:
-            queued.append(f"{job_id} {g} {s} {code} {m} {st} {e} {n} {ck}")
-    if queued:
-        ids = " ".join(shlex.quote(q.split()[0]) for q in queued)
+    reps = pod_reports()
+    if not reps:
+        raise RuntimeError("No pod yet. Add one on the Pod tab first.")
+    live = {i: r for i, r in reps.items() if isinstance(r, dict)}
+    ready = sorted(i for i, r in live.items() if r.get("setup"))
+    if not ready:
+        raise RuntimeError("No pod is reachable and set up. Run 'Set up' on the Pod tab first"
+                           + "".join(f"; {pod_name(i)}: {e}" for i, e in sorted(reps.items()) if i not in live) + ".")
+    if FINISHER.snapshot()["mode"] == "upload-terminate" and (nokey := [i for i in ready if not live[i].get("wandb_key")]):
+        raise RuntimeError(f"'Upload to W&B, then terminate' is selected, but {names(nokey)} "
+                           f"{'has' if len(nokey) == 1 else 'have'} no W&B key. "
+                           "Run 'Set up' with your key, or change the setting on the Runs tab.")
+    # a run that some pod already has (waiting, under way or finished) is not queued again, on any pod
+    taken = {k for k, j in cached_results().items() if j.get("state") == "done"}    # finished on an earlier pod
+    for r in live.values():
+        taken |= set(r.get("queue", []))
+        taken |= {k for k, j in r.get("jobs", {}).items() if j.get("state") == "done" or j.get("state") in ACTIVE}
+    skipped = [w[0] for w in wanted if w[0] in taken]
+    todo = [w for w in wanted if w[0] not in taken]
+
+    # Spread the runs: each goes to the pod with the least work waiting (its queue + the run it is on),
+    # the lowest-numbered pod first among equals.  With idle pods that is one run per pod; a pod only gets
+    # a second run once every pod has one, i.e. when there are more runs than pods.
+    load = {i: len(live[i].get("queue", [])) + (1 if live[i].get("current") else 0) for i in ready}
+    lines, assigned = {i: [] for i in ready}, {}
+    for job_id, code, m, st in todo:
+        i = min(ready, key=lambda k: (load[k], k))
+        load[i] += 1
+        assigned[job_id] = i
+        lines[i].append(f"{job_id} {g} {s} {code} {m} {st} {e} {n} {ck}")
+
+    def queue_on(i):
+        FINISHER.push(i)    # a fresh pod has not been told what to do when the runs finish
+        ids = " ".join(shlex.quote(q.split()[0]) for q in lines[i])
         cmd = (f"set -e; mkdir -p {REMOTE_DASH}/runs; cd {REMOTE_DASH}; "
                f"for j in {ids}; do mkdir -p runs/$j; rm -f runs/$j/DONE; echo queued > runs/$j/state; done; "
                f"flock queue.lock bash -c 'cat >> queue.txt'; {START_QUEUE}; tmux ls")
-        rc, out = ssh(cmd, stdin=("\n".join(queued) + "\n").encode(), timeout=60)
+        rc, out = ssh(i, cmd, stdin=("\n".join(lines[i]) + "\n").encode(), timeout=60)
         if rc != 0:
-            raise RuntimeError("could not queue the jobs: " + out.strip()[-300:])
-        FINISHER.arm()
-    return {"queued": [q.split()[0] for q in queued], "skipped": skipped}
+            raise RuntimeError(out.strip()[-300:] or "ssh failed")
+        FINISHER.arm(i)
+        return True
+
+    done = in_parallel(queue_on, [i for i in ready if lines[i]])
+    failed = {i: e for i, e in done.items() if e is not True}
+    queued = [job_id for job_id, i in assigned.items() if i not in failed]
+    if failed:
+        raise RuntimeError("could not queue the runs on " + "; ".join(f"{pod_name(i)}: {e}" for i, e in sorted(failed.items()))
+                           + (f". {len(queued)} run{'' if len(queued) == 1 else 's'} queued on the other pods." if queued else "."))
+    return {"queued": queued, "skipped": skipped, "assigned": assigned, "pods": sorted(set(assigned.values()))}
+
+
+STOP_RUNS = (f"cd {REMOTE_DASH} 2>/dev/null || exit 0; flock queue.lock bash -c ': > queue.txt'; "
+             # [x] patterns: pkill -f must not match this very command line
+             "tmux kill-session -t dash 2>/dev/null; pkill -f 'maze/core/[t]rain.py'; pkill -f '[e]val_ckpts.py'; "
+             "pkill -9 -f '[w]andb-service'; rm -f current; "
+             "echo \"[$(date +%H:%M:%S)] stopped from the dashboard\" >> STATUS; true")
+
+
+def on_each(pods: list[int], remote_cmd: str) -> list[int]:
+    """Run one command on several pods. -> the pods where it worked; raises if it worked on none."""
+    def one(i):
+        rc, out = ssh(i, remote_cmd, timeout=60)
+        if rc != 0:
+            raise RuntimeError(out.strip()[-300:] or "ssh failed")
+        return True
+
+    done = in_parallel(one, pods)
+    ok = sorted(i for i, r in done.items() if r is True)
+    if pods and not ok:
+        raise RuntimeError("; ".join(f"{pod_name(i)}: {e}" for i, e in sorted(done.items())))
+    return ok
 
 
 def stop() -> dict:
-    rc, out = ssh(f"cd {REMOTE_DASH} 2>/dev/null || exit 0; flock queue.lock bash -c ': > queue.txt'; "
-                  # [x] patterns: pkill -f must not match this very command line
-                  "tmux kill-session -t dash 2>/dev/null; pkill -f 'maze/core/[t]rain.py'; pkill -f '[e]val_ckpts.py'; "
-                  "pkill -9 -f '[w]andb-service'; rm -f current; "
-                  "echo \"[$(date +%H:%M:%S)] stopped from the dashboard\" >> STATUS; true", timeout=60)
-    if rc != 0:
-        raise RuntimeError(out.strip()[-300:] or "ssh failed")
-    return {"stopped": True}
+    """Cancel the runs and clear the queue on every pod (the pods stay on)."""
+    return {"stopped": on_each(configured(), STOP_RUNS)}
 
 
 def resume() -> dict:
-    rc, out = ssh(START_QUEUE, timeout=60)
-    if rc != 0:
-        raise RuntimeError(out.strip()[-300:] or "ssh failed")
-    return {"resumed": True}
+    """Restart the queue runner on the pods that have runs waiting but no runner.  Never on a pod with an
+    empty queue: an empty queue makes queue.sh call finish.sh, which may upload and terminate the pod."""
+    reps = pod_reports()
+    stalled = [i for i, r in reps.items() if isinstance(r, dict) and r.get("queue") and not r.get("running")]
+    return {"resumed": on_each(stalled, START_QUEUE)}
 
 
 # ---------------------------------------------------------------------------------------------
@@ -614,10 +820,11 @@ def save_dir() -> Path:
     return downloads_dir() / "maze-runs"
 
 
-def download_runs(models: bool, note) -> list[str]:
-    """Copy every finished (done or failed) run folder from the pod to Downloads/maze-runs/<run id>/.
+def download_runs(models: bool, note, pod: int) -> list[str]:
+    """Copy every finished (done or failed) run folder from one pod to Downloads/maze-runs/<run id>/.
     A run already saved in its finished state is skipped.  -> the run ids copied."""
-    rep = pod_report()
+    rep = pod_report(pod)
+    cfg = load_cfg(pod)
     dest = save_dir()
     wanted = []
     for job_id, j in sorted(rep["jobs"].items()):
@@ -640,8 +847,9 @@ def download_runs(models: bool, note) -> list[str]:
     dest.mkdir(parents=True, exist_ok=True)
     n_files = n_bytes = 0
     with tempfile.TemporaryFile() as err:
-        p = subprocess.Popen(ssh_argv(load_cfg(), cmd), stdout=subprocess.PIPE, stderr=err,
-                             stdin=subprocess.DEVNULL, env=ssh_env(), **detached())
+        had = passphrase(pod) is not None
+        p = subprocess.Popen(ssh_argv(pod, cfg, cmd), stdout=subprocess.PIPE, stderr=err,
+                             stdin=subprocess.DEVNULL, env=ssh_env(pod), **detached())
         try:
             with tarfile.open(fileobj=p.stdout, mode="r|") as tar:
                 for m in tar:
@@ -667,7 +875,7 @@ def download_runs(models: bool, note) -> list[str]:
         err.seek(0)
         text = err.read().decode("utf-8", "replace").strip()
     if rc != 0:
-        check_auth(rc, text)
+        check_auth(rc, text, pod, cfg, had)
         raise RuntimeError(text.splitlines()[-1] if text else f"copy failed (exit code {rc})")
     for job_id, state in wanted:    # written last: a copy that was cut off is not marked as saved
         (dest / job_id / "DOWNLOADED.json").write_text(json.dumps(
@@ -690,17 +898,17 @@ STOP_POD = (
 )
 
 
-def stop_pod(note):
+def stop_pod(note, pod: int):
     """Ask RunPod to stop this pod, then wait until it really stops answering."""
     note("asking RunPod to stop the pod")
-    rc, out = ssh(STOP_POD, timeout=90)
+    rc, out = ssh(pod, STOP_POD, timeout=90)
     said = out.strip().splitlines()
     if rc in (3, 4):
         raise RuntimeError(said[-1])
     for _ in range(12):     # up to ~2 minutes for the container to go away
         time.sleep(10)
         try:
-            alive = ssh("true", timeout=15)[0] == 0
+            alive = ssh(pod, "true", timeout=15)[0] == 0
         except RuntimeError:
             alive = False
         if not alive:
@@ -714,66 +922,70 @@ class Finisher:
     """Holds the "when the runs finish" setting, and does the work in a background thread.
 
     mode     "none"              nothing happens when the runs finish
-             "download-stop"     this server copies the run folders to Downloads, then stops the pod
-                                 (needs this computer on: watch() below)
-             "upload-terminate"  the POD uploads the run folders to Weights & Biases, checks them, and
+             "download-stop"     this server copies each pod's run folders to Downloads, then stops that pod,
+                                 as soon as that pod's own runs have finished (needs this computer on: watch())
+             "upload-terminate"  each POD uploads its run folders to Weights & Biases, checks them, and
                                  terminates itself (pod/finish.sh; works with this computer off)
     models   also save model files (*.pt, *.zanj)
     train_online  let the trainer log to W&B live as well (worker.sh)
-    armed    runs were started (or seen running) since the last finish.  Only an armed finisher acts, so
-             switching "download-stop" on while the pod sits idle does not stop it straight away.
-    The pod needs to know the mode too: push() writes it to /workspace/dash/finish.conf.
+    armed    the pods (slot indices) on which runs were started, or seen running, since they were last
+             finished.  Only an armed pod is acted on, so switching "download-stop" on while a pod sits idle
+             does not stop it straight away.
+    Every pod needs to know the mode too: push() writes it to /workspace/dash/finish.conf.
     """
 
     def __init__(self):
         self.lock = threading.Lock()
-        self.mode, self.armed, self.models, self.train_online = "none", False, True, False
+        self.mode, self.armed, self.models, self.train_online = "none", set(), True, False
         self.busy, self.phase, self.message = False, "idle", ""
         try:
             saved = json.loads(AUTO_CFG.read_text(encoding="utf-8"))
             mode = saved.get("mode") or ("download-stop" if saved.get("enabled") else "none")
             self.mode = mode if mode in FINISH_MODES else "none"
-            self.armed, self.models = bool(saved.get("armed")), bool(saved.get("models", True))
+            armed = saved.get("armed")      # a list of pods; True in files written when there was one pod
+            self.armed = ({int(i) for i in armed if isinstance(i, int) and 0 <= i < MAX_PODS}
+                          if isinstance(armed, list) else {0} if armed else set())
+            self.models = bool(saved.get("models", True))
             self.train_online = bool(saved.get("train_online"))
         except (OSError, ValueError):
             pass
 
     def save(self):
         LOCAL.mkdir(exist_ok=True)
-        AUTO_CFG.write_text(json.dumps({"mode": self.mode, "armed": self.armed, "models": self.models,
+        AUTO_CFG.write_text(json.dumps({"mode": self.mode, "armed": sorted(self.armed), "models": self.models,
                                         "train_online": self.train_online}), encoding="utf-8")
 
     def conf(self) -> bytes:
-        """finish.conf for the pod (sourced by pod/finish.sh and pod/worker.sh)."""
+        """finish.conf for a pod (sourced by pod/finish.sh and pod/worker.sh)."""
         with self.lock:
             return (f"MODE={self.mode}\nMODELS={int(self.models)}\n"
                     f"TRAIN_ONLINE={int(self.train_online)}\n").encode()
 
-    def push(self):
-        """Tell the pod.  Raises RuntimeError if the pod cannot be reached."""
-        rc, out = ssh(f"mkdir -p {REMOTE_DASH} && cat > {REMOTE_DASH}/finish.conf", stdin=self.conf(), timeout=40)
+    def push(self, pod: int):
+        """Tell one pod.  Raises RuntimeError if the pod cannot be reached."""
+        rc, out = ssh(pod, f"mkdir -p {REMOTE_DASH} && cat > {REMOTE_DASH}/finish.conf", stdin=self.conf(), timeout=40)
         if rc != 0:
             raise RuntimeError("could not send the setting to the pod: " + (out.strip()[-200:] or "ssh failed"))
 
-    def configure(self, mode: str, models: bool, train_online: bool, armed: bool | None = None):
+    def configure(self, mode: str, models: bool, train_online: bool, armed: set | None = None):
         with self.lock:
             self.mode, self.models, self.train_online = mode, models, train_online
             if armed is not None:
-                self.armed = armed
+                self.armed = set(armed)
             if not self.busy:
                 self.phase, self.message = "idle", ""
             self.save()
 
-    def arm(self):
+    def arm(self, pod: int):
         with self.lock:
-            if not self.armed:
-                self.armed = True
+            if pod not in self.armed:
+                self.armed.add(pod)
                 self.save()
 
     def snapshot(self) -> dict:
         with self.lock:
-            return {"mode": self.mode, "armed": self.armed, "models": self.models, "busy": self.busy,
-                    "train_online": self.train_online,
+            return {"mode": self.mode, "armed": bool(self.armed), "armed_pods": sorted(self.armed),
+                    "models": self.models, "busy": self.busy, "train_online": self.train_online,
                     "phase": self.phase, "message": self.message, "dir": str(save_dir())}
 
     def note(self, message: str, phase: str | None = None):
@@ -782,68 +994,86 @@ class Finisher:
             if phase:
                 self.phase = phase
 
-    def start(self, download: bool, stop: bool) -> bool:
+    def start(self, download: bool, stop: bool, pods: list[int]) -> bool:
         with self.lock:
             if self.busy:
                 return False
             self.busy = True
-        threading.Thread(target=self.run, args=(download, stop), daemon=True).start()
+        threading.Thread(target=self.run, args=(download, stop, list(pods)), daemon=True).start()
         return True
 
-    def run(self, download: bool, stop: bool):
+    def run(self, download: bool, stop: bool, pods: list[int]):
         now = lambda: time.strftime("%H:%M")
-        saved, problems = "", []
+        n_saved, stopped, problems = 0, [], []
         try:
             if download:
                 self.note("checking what to save", "saving")
                 try:
                     sync()      # refreshes local/results, so the Results tab has the final scores too
-                    ids = download_runs(self.models, self.note)
-                    saved = (f"Saved {len(ids)} run{'' if len(ids) == 1 else 's'} to {save_dir()} at {now()}."
-                             if ids else f"Results were already saved in {save_dir()}.")
-                except RuntimeError as e:
-                    problems.append(f"Saving failed: {e}")
-            if stop:
-                # The pod is stopped even if saving failed: a stopped pod keeps /workspace, so nothing is
-                # lost, while leaving it running keeps costing money.
-                self.note("stopping the pod", "stopping")
-                try:
-                    stop_pod(self.note)
-                    saved += f" Pod stopped at {now()}."
-                    if problems:
-                        problems.append("The run folders are still on the stopped pod's /workspace.")
-                except RuntimeError as e:
-                    problems.append(f"The pod was NOT stopped: {e}. Stop it in the RunPod console.")
+                except RuntimeError:
+                    pass        # an unreachable pod is reported by its own copy below
+            for i in pods:
+                who = pod_name(i).capitalize()
+                note = lambda message, phase=None, who=who: self.note(f"{who}: {message}", phase)
+                if download:
+                    note("checking what to save", "saving")
+                    try:
+                        n_saved += len(download_runs(self.models, note, i))
+                    except RuntimeError as e:
+                        problems.append(f"{who}: saving failed: {e}.")
+                if stop:
+                    # The pod is stopped even if saving failed: a stopped pod keeps /workspace, so nothing is
+                    # lost, while leaving it running keeps costing money.
+                    note("stopping the pod", "stopping")
+                    try:
+                        stop_pod(note, i)
+                        stopped.append(i)
+                    except RuntimeError as e:
+                        problems.append(f"{who} was NOT stopped: {e}. Stop it in the RunPod console.")
         finally:
+            said = []
+            if download:
+                said.append(f"Saved {n_saved} run{'' if n_saved == 1 else 's'} to {save_dir()} at {now()}."
+                            if n_saved else f"Nothing new to save in {save_dir()}.")
+            if stopped:
+                said.append(f"Stopped {names(stopped)} at {now()}.")
+                if any("saving failed" in p for p in problems):
+                    problems.append("The run folders are still on a stopped pod's /workspace.")
             with self.lock:
                 self.busy = False
                 self.phase = "error" if problems else ("stopped" if stop else "saved")
-                self.message = " ".join([saved.strip()] + problems).strip()
+                self.message = " ".join(said + problems).strip()
                 if stop:
-                    self.armed = False
+                    self.armed -= set(pods)
                     self.save()
 
     def watch(self):
-        """Background loop: once the armed queue has drained, save and stop.  Runs without the page open."""
+        """Background loop: once an armed pod's queue has drained, save its runs and stop it.  Each pod is
+        handled when its own runs finish, so a pod that is done does not wait for the others.  Runs without
+        the page open."""
         while True:
             time.sleep(20)
             with self.lock:
-                due = self.mode == "download-stop" and self.armed and not self.busy
-            if not due or not load_cfg().get("host"):
+                due = self.mode == "download-stop" and bool(self.armed) and not self.busy
+                armed = sorted(self.armed)
+            have = configured()
+            armed = [i for i in armed if i in have]
+            if not due or not armed:
                 continue
             try:
-                rep = pod_report()
+                reps = pod_reports(armed)
             except PassphraseNeeded:
-                self.note("Waiting: the ssh key is locked. Open the dashboard and enter the passphrase.", "waiting")
+                self.note("Waiting: an ssh key is locked. Open the dashboard and enter the passphrase.", "waiting")
                 continue
-            except RuntimeError as e:
-                self.note(f"Waiting: could not reach the pod ({e}).", "waiting")
-                continue
-            active = any(j.get("state") in ACTIVE for j in rep["jobs"].values())
-            if rep.get("running") or rep.get("queue") or active:
+            finished = [i for i in armed if isinstance(reps[i], dict) and not going(reps[i])]
+            lost = {i: reps[i] for i in armed if not isinstance(reps[i], dict)}
+            if finished:
+                self.start(download=True, stop=True, pods=finished)
+            elif lost:
+                self.note("Waiting: could not reach " + "; ".join(f"{pod_name(i)} ({e})" for i, e in sorted(lost.items()))
+                          + ".", "waiting")
+            else:
                 self.note("Waiting for the runs to finish.", "waiting")
-                continue
-            self.start(download=True, stop=True)
 
 
 FINISH_MODES = ("none", "download-stop", "upload-terminate")
@@ -918,8 +1148,8 @@ def fetch_from_wandb():
             f"at {time.strftime('%H:%M')} ({len(known)} run{'' if len(known) == 1 else 's'} there with scores).")
 
 
-def test_connection() -> dict:
-    rc, out = ssh("echo ok; hostname; nvidia-smi --query-gpu=name,memory.total --format=csv,noheader 2>&1 | head -4; "
+def test_connection(pod: int) -> dict:
+    rc, out = ssh(pod, "echo ok; hostname; nvidia-smi --query-gpu=name,memory.total --format=csv,noheader 2>&1 | head -4; "
                   f"[ -f {SETUP_MARK} ] && echo SETUP_OK || echo SETUP_MISSING", timeout=40)
     lines = out.strip().splitlines()
     if rc != 0 or not lines or lines[0] != "ok":
@@ -979,9 +1209,10 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(data)
         elif path == "/api/state":
-            self.send_json({"config": load_cfg(), "codes": discover_codes(), "task": TASK.snapshot(),
-                            "unlocked": PASSPHRASE["value"] is not None, "finish": FINISHER.snapshot(),
-                            "jobs": {k: v for k, j in cached_results().items() if (v := view(k, j, False))}})
+            self.send_json({"pods": load_pods(), "codes": discover_codes(), "task": TASK.snapshot(),
+                            "unlocked": sorted(PASSPHRASES), "finish": FINISHER.snapshot(),
+                            "jobs": (saved := {k: v for k, j in cached_results().items() if (v := view(k, j, False))}),
+                            "datasets": dataset_check(saved)})
         elif path == "/api/task":
             self.send_json(TASK.snapshot())
         else:
@@ -994,37 +1225,55 @@ class Handler(BaseHTTPRequestHandler):
             n = int(self.headers.get("Content-Length") or 0)
             body = json.loads(self.rfile.read(n) or b"{}") if n < 1_000_000 else {}
             path = self.path.split("?")[0]
-            if path == "/api/config":
-                cfg = clean_cfg(body)
-                LOCAL.mkdir(exist_ok=True)
-                if cfg != load_cfg():
+            if path == "/api/config":     # {"pod": slot, host, port, user, key}; an empty host empties the slot
+                pod = pod_index(body.get("pod", 0))
+                pods = load_pods()
+                cfg = clean_cfg(body) if str(body.get("host", "")).strip() else dict(EMPTY_POD)
+                same = [i for i, p in enumerate(pods) if i != pod and cfg["host"] and
+                        (p["host"], p["port"] or "22") == (cfg["host"], cfg["port"] or "22")]
+                if same:
+                    raise ValueError(f"That address is already {pod_name(same[0])}.")
+                if cfg != pods[pod]:
                     KNOWN_HOSTS.unlink(missing_ok=True)   # a new pod has a new host key
-                if cfg.get("key") != load_cfg().get("key"):
-                    PASSPHRASE["value"] = None            # a different key has a different passphrase
-                POD_CFG.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
-                out = {"config": cfg}
-            elif path == "/api/test":
-                out = test_connection()
-            elif path == "/api/passphrase":     # {"passphrase": "..."} unlocks, {} forgets
+                if cfg.get("key") != pods[pod].get("key") or not cfg["host"]:
+                    PASSPHRASES.pop(pod, None)            # a different key has a different passphrase
+                pods[pod] = cfg
+                save_pods(pods)
+                out = {"config": cfg, "pods": pods, "unlocked": sorted(PASSPHRASES)}
+            elif path == "/api/test":       # {"pod": slot}
+                out = test_connection(pod_index(body.get("pod", 0)))
+            elif path == "/api/passphrase":
+                # {"pod": slot, "passphrase": "..."} keeps that pod's passphrase and tries it;
+                # {"pod": slot} forgets that pod's; {} forgets them all
                 value = body.get("passphrase")
                 if value is None or value == "":
-                    PASSPHRASE["value"] = None
-                    out = {"unlocked": False}
+                    if body.get("pod") is None:
+                        PASSPHRASES.clear()
+                    else:
+                        PASSPHRASES.pop(pod_index(body["pod"]), None)
                 else:
                     if not isinstance(value, str) or len(value) > 1000 or "\n" in value or "\r" in value:
                         raise ValueError("A passphrase is a single line of text.")
-                    PASSPHRASE["value"] = value
-                    out = {"unlocked": True, **test_connection()}   # raises PassphraseNeeded if it is wrong
-            elif path == "/api/setup":
+                    pod = pod_index(body.get("pod"))
+                    if pod not in configured():
+                        raise ValueError("Save the pod's address on the Pod tab first.")
+                    PASSPHRASES[pod] = value
+                    test_connection(pod)   # raises PassphraseNeeded (and forgets it again) if it is wrong
+                out = {"unlocked": sorted(PASSPHRASES)}
+            elif path == "/api/setup":      # {"wandb_key": optional, "pods": [slots], default every pod with an address}
                 key = str(body.get("wandb_key", "")).strip()
                 if key and not re.fullmatch(r"[A-Za-z0-9_-]{20,200}", key):
                     raise ValueError("That does not look like a W&B API key.")
-                ssh("true", timeout=40)     # a locked key is reported here, where the page can ask for it
+                have = configured()
+                pods = sorted({pod_index(i) for i in body["pods"]}) if isinstance(body.get("pods"), list) else have
+                if not pods or any(i not in have for i in pods):
+                    raise ValueError("Save the pod's address on the Pod tab first.")
+                ssh(pods[0], "true", timeout=40)     # a locked key is reported here, where the page can ask for it
                 if key:
                     WANDB_KEY["value"] = key
-                if not TASK.start("Pod setup", setup_pod, key):
+                if not TASK.start("Pod setup", setup_pods, pods, key):
                     raise RuntimeError("Setup is already running.")
-                out = {"started": True}
+                out = {"started": True, "pods": pods}
             elif path == "/api/sync":
                 out = sync()
             elif path == "/api/launch":
@@ -1042,22 +1291,16 @@ class Handler(BaseHTTPRequestHandler):
                 if mode == "download-stop" and before["mode"] != "download-stop":
                     # switching on: wait for runs only if some are going right now, so that choosing this
                     # on an idle pod does not stop it straight away
-                    try:
-                        rep = pod_report()
-                        armed = bool(rep.get("running") or rep.get("queue"))
-                    except PassphraseNeeded:
-                        raise
-                    except RuntimeError:
-                        armed = False
+                    armed = {i for i, r in pod_reports().items()
+                             if isinstance(r, dict) and (r.get("running") or r.get("queue"))}
                 FINISHER.configure(mode, bool(body.get("models", True)), bool(body.get("train_online")), armed)
                 out = FINISHER.snapshot()
-                try:
-                    FINISHER.push()
-                    out["pushed"] = True
-                except PassphraseNeeded:
-                    raise
-                except RuntimeError as e:   # saved here; launch() sends it again before queueing anything
-                    out["pushed"], out["push_error"] = False, str(e)
+                # saved here; launch() sends it again to each pod before queueing anything on it
+                failed = {i: e for i, e in in_parallel(lambda i: FINISHER.push(i) or True, configured()).items()
+                          if e is not True}
+                out["pushed"] = not failed
+                if failed:
+                    out["push_error"] = "; ".join(f"{pod_name(i)}: {e}" for i, e in sorted(failed.items()))
             elif path == "/api/wandb/fetch":  # {"key": optional}: copy what pods uploaded to W&B into Downloads
                 key = str(body.get("key", "")).strip()
                 if key:
@@ -1070,19 +1313,23 @@ class Handler(BaseHTTPRequestHandler):
                     FINISHER.busy = True
                 threading.Thread(target=fetch_from_wandb, daemon=True).start()
                 out = FINISHER.snapshot()
-            elif path == "/api/finish/now":  # {"stop": bool, "force": bool}: save now, optionally stop the pod
+            elif path == "/api/finish/now":  # {"stop": bool, "force": bool}: save now, optionally stop the pods
                 want_stop = bool(body.get("stop"))
-                rep = pod_report()           # also surfaces a locked key here, where the page can ask
-                if want_stop and not body.get("force") and (rep.get("running") or rep.get("queue")):
-                    raise ValueError("Runs are still going on the pod.")
-                if not FINISHER.start(download=True, stop=want_stop):
+                reps = pod_reports()         # also surfaces a locked key here, where the page can ask
+                up = sorted(i for i, r in reps.items() if isinstance(r, dict))
+                if not up:
+                    raise RuntimeError("No pod can be reached"
+                                       + "".join(f"; {pod_name(i)}: {e}" for i, e in sorted(reps.items())) + ".")
+                if want_stop and not body.get("force") and any(reps[i].get("running") or reps[i].get("queue") for i in up):
+                    raise ValueError("Runs are still going on the pods.")
+                if not FINISHER.start(download=True, stop=want_stop, pods=up):
                     raise RuntimeError("Already saving or stopping.")
                 out = FINISHER.snapshot()
             else:
                 return self.send_json({"error": "not found"}, 404)
             self.send_json(out)
         except PassphraseNeeded as e:
-            self.send_json({"error": str(e), "need": "passphrase"}, 401)
+            self.send_json({"error": str(e), "need": "passphrase", "pod": e.pod}, 401)
         except (ValueError, RuntimeError) as e:
             self.send_json({"error": str(e)}, 400)
 

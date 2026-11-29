@@ -20,12 +20,17 @@ Every code (with the exception of Manhattan, Solpath, and Compass) must satisfy,
   * meta round trip: from_meta(code.meta()) rebuilds an identical code.
 
 Timing (`code.start`, saved in the checkpoint as "start"):
+  adjlist_start active from the <ADJLIST_START> token on (position 0), so the adjacency
+                list is active too.  The rule of the `solpath` code, and of that code only.
   adjlist_end   (legacy) active from <ADJLIST_END> on
   origin_end    active from the <ORIGIN_END> token on (after the origin coordinate);
                 the same rule for static and dynamic codes, so they are timing-matched.
-Every generated token is active under both rules (generation is after <PATH_START>).
-The `solpath` code (codes_solpath.py) ignores `start`: it writes on every coordinate
-token, the adjacency list included, and is not decodable (like `manhattan`).
+Every generated token is active under every rule (generation is after <PATH_START>).
+A code class names the rules it implements (`start_rules`) and the one it uses when none
+is asked for (`start`).  Every code has adjlist_end (default) and origin_end, except
+`solpath` (codes_solpath.py), which has adjlist_start and nothing else: it writes on every
+coordinate token, the adjacency list included, needs no start argument, and is not
+decodable (like `manhattan`).  make_code rejects a rule the code does not implement.
 
 Checkpoint format (injector.final.pt / injector.iter_*.pt): {"W": [F, d], "code": name,
 "code_meta": {...}, "start", "layer", "scale", ...}. Legacy edge/onion files carry "W_inj"
@@ -36,18 +41,25 @@ from __future__ import annotations
 
 import torch
 
-ADJLIST_END, TARGET_START, TARGET_END, ORIGIN_START, ORIGIN_END, PATH_START = 1, 2, 3, 4, 5, 6  # maze_dataset vocab ids
-START_RULES = ("adjlist_end", "origin_end")
+ADJLIST_START, ADJLIST_END, TARGET_START, TARGET_END, ORIGIN_START, ORIGIN_END, PATH_START = 0, 1, 2, 3, 4, 5, 6  # maze_dataset vocab ids
+START_RULES = ("adjlist_start", "adjlist_end", "origin_end")
+START_TOKEN = {"adjlist_start": ADJLIST_START, "adjlist_end": ADJLIST_END, "origin_end": ORIGIN_END}  # rule -> its start token
 
 
 def start_positions(tokens: torch.Tensor, end_pos: torch.Tensor, start: str) -> torch.Tensor:
-    """[B] long: first active position. adjlist_end -> end_pos; origin_end -> the first
+    """[B] long: first active position. adjlist_start -> the first <ADJLIST_START> token
+    (position 0 in the AOTP tokenization, also the fallback, so an empty prefix is simply
+    inactive); adjlist_end -> end_pos; origin_end -> the first
     <ORIGIN_END> token after end_pos (end_pos + 3 in the AOTP tokenization; if the prefix
     ends before it, that same fallback, so an empty/short prefix is simply inactive)."""
     assert start in START_RULES, start
     end_pos = end_pos.long()
     if start == "adjlist_end":
         return end_pos
+    if start == "adjlist_start":
+        if tokens.shape[1] == 0:
+            return torch.zeros_like(end_pos)
+        return (tokens == ADJLIST_START).long().argmax(1).to(end_pos.device)   # first hit; 0 if there is none
     if tokens.shape[1] == 0:
         return end_pos + 3
     pos = torch.arange(tokens.shape[1], device=tokens.device)[None, :]
@@ -66,7 +78,8 @@ class GraftCode:
     name: str = "abstract"
     n_features: int
     dynamic: bool = False
-    start: str = "adjlist_end"   # see START_RULES; set after construction (make_code(start=...), load_injector)
+    start: str = "adjlist_end"   # see START_RULES; the class value is the code's default, make_code(start=...) / load_injector set it
+    start_rules: tuple = ("adjlist_end", "origin_end")   # the rules this code implements (solpath: adjlist_start only)
 
     # ---- static codes implement this ------------------------------------------------
     def rows(self, conn: torch.Tensor) -> torch.Tensor:
@@ -156,15 +169,26 @@ def register(cls):
     return cls
 
 
-def make_code(name: str, grid_n: int, start: str = "adjlist_end", **kw) -> GraftCode:
+def default_start(name: str) -> str:
+    """The start rule make_code(name, ...) uses when none is given: adjlist_end, except
+    solpath -> adjlist_start."""
+    if name.startswith("onion-"):
+        return OnionCode.start
+    _import_codes()
+    return CODES.get(name, GraftCode).start
+
+
+def make_code(name: str, grid_n: int, start: str | None = None, **kw) -> GraftCode:
     """name: edge | onion-checker | onion-full | vertex | degree | ego | manhattan | compass | solpath | axdeg
-    | axdeg1h (see codes_*.py)."""
+    | axdeg1h (see codes_*.py).  start: one of the code's `start_rules`; None = the code's default."""
     if name.startswith("onion-"):
         code = OnionCode(grid_n, layout=name.removeprefix("onion-"), **kw)
     else:
         _import_codes()
         code = CODES[name](grid_n, **kw)
+    start = type(code).start if start is None else start
     assert start in START_RULES, start
+    assert start in code.start_rules, f"code {name!r} does not implement start={start!r} (it has {code.start_rules})"
     code.start = start
     return code
 
@@ -243,7 +267,13 @@ def load_injector(path, device="cpu"):
     if "W" in d and "code" in d:
         code = make_code(d["code"], int(d["grid_n"]), **d.get("code_meta", {})) if not str(d["code"]).startswith("onion") \
             else OnionCode.from_meta(int(d["grid_n"]), d["code_meta"])
-        code.start = str(d.get("start", "adjlist_end"))
+        start = str(d.get("start", "adjlist_end"))
+        if len(code.start_rules) == 1:
+            # a code with a single rule (solpath) has no choice.  Files written while solpath still ignored
+            # `start` say adjlist_end or origin_end, but those grafts were written from <ADJLIST_START> on.
+            start = code.start_rules[0]
+        assert start in code.start_rules, f"code {d['code']!r} does not implement start={start!r}"
+        code.start = start
         inj = GraftInjector(code, d["W"].shape[1], layer=int(d.get("layer", 0)), scale=float(d.get("scale", 1.0)))
         inj.W.data = d["W"].clone()
         inj.gain.fill_(float(d.get("gain", 1.0)))

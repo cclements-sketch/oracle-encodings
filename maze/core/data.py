@@ -17,6 +17,7 @@ adjacency list (positions 1..end_pos-1 -> `;`) so the injected channel is the
 only source of connectivity (see VARIANTS_SPEC.md C).
 """
 
+import hashlib
 import multiprocessing
 from pathlib import Path
 
@@ -99,6 +100,26 @@ def dummify_pretok(src_path: Path, out_path: Path, semicolon_id: int) -> Path:
     _dummify_flat(d["tokens"], d["offsets"], d["end_pos"], semicolon_id)
     torch.save(d, out_path)
     return out_path
+
+
+def pretok_fingerprint(path: Path | str) -> str:
+    """sha256 of a pretok file's CONTENT (tokens, offsets, conn, end_pos: names, dtypes, shapes, values),
+    not of the file's bytes, so it only depends on the mazes.  Two machines trained on the same mazes
+    iff they report the same value.  Cached next to the file as <name>.sha256."""
+    path = Path(path)
+    side = path.with_name(path.name + ".sha256")
+    if side.exists() and side.stat().st_mtime >= path.stat().st_mtime:
+        cached = side.read_text().strip()
+        if len(cached) == 64:
+            return cached
+    d = torch.load(path, weights_only=True)
+    h = hashlib.sha256()
+    for key in ("tokens", "offsets", "conn", "end_pos"):
+        a = d[key].contiguous().cpu().numpy()
+        h.update(f"{key}|{a.dtype.str}|{a.shape}|".encode())
+        h.update(a.tobytes())
+    side.write_text(h.hexdigest() + "\n")
+    return h.hexdigest()
 
 
 def find_pretok(base_path: Path | str, dummy: bool = False) -> Path:

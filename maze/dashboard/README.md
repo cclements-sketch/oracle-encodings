@@ -1,7 +1,7 @@
 # Maze graft dashboard
 
-A small local web page for running the graft-code experiments (`maze/core/codes_*.py`) on a RunPod pod
-and comparing each grafted model with an ungrafted one.
+A small local web page for running the graft-code experiments (`maze/core/codes_*.py`) on up to five
+RunPod pods and comparing each grafted model with an ungrafted one.
 
 ```
 python maze/dashboard/server.py        # opens http://127.0.0.1:8765
@@ -12,8 +12,12 @@ packages. The server listens on 127.0.0.1 only.
 
 ## Tabs
 
-**Pod.** Paste the "SSH over exposed TCP" line from the RunPod console (or type host / port / user / key
-file), then *Save and test*. *Set up pod* is needed once per pod: it copies `maze/core`,
+**Pod.** Five pod slots (*Pod 1* … *Pod 5*); use as many as you have pods. Pick a slot, paste that pod's
+"SSH over exposed TCP" line from the RunPod console (or type host / port / user / key file), then *Save
+and test*. The dot on each slot is green when the pod answers, blue while it is running experiments and
+red when it cannot be reached; *Remove this pod* empties a slot without touching the pod. Each pod has its
+own ssh key and passphrase (pods that use the same key file share the passphrase). *Set up all pods* (or *Set up pod N only*) is needed once per pod, and the
+pods are set up at the same time: it copies `maze/core`,
 `maze/paper/curves/eval_ckpts.py` and `maze/dashboard/pod/` to `/workspace/maze`, installs
 maze-transformer (this checkout's submodule if it is checked out, otherwise a clone of the pinned commit
 made on the pod), `fire wandb zanj`, and tmux. Run it again after editing anything in `maze/core`.
@@ -22,26 +26,50 @@ made on the pod), `fire wandb zanj`, and tmux. Run it again after editing anythi
 reading the files, so a new `codes_foo.py` shows up by itself; it also has to be listed in `GRAFT_CODES`
 in `maze/core/train.py` before the trainer accepts it). Tick the experiments to run; each row shows
 whether that experiment has already been run with the settings below it (grid / seed / maze count /
-epochs / graft mode / start). *Select not yet run* ticks everything that still needs running. The run
+epochs / graft mode, and the start chosen in its row). *Select not yet run* ticks everything that still needs running. The run
 plan lists exactly what will be queued:
 
 - one ungrafted baseline (`train.py --inject none`), trained once and shared by every experiment with
   the same settings;
 - one grafted run per ticked code (`train.py --inject fixed|trainable --inject_code <code>`).
 
-Runs that are already done (on this pod, or saved in `local/results/` from an earlier one) or under way
+Each row has its own "Graft starts at" dropdown: `<ADJLIST_END>` or `<ORIGIN_END>` (run ids ending in
+`-ae` / `-oe`) for every code except `solpath`, whose only choice is `<ADJLIST_START>` (`-as`). The
+choices come from the code class's `start_rules` in `maze/core/codes_*.py`.
+
+**Several pods.** The runs to queue are spread over the pods that answer and are set up: each run goes to
+the pod with the least work waiting (its queue plus the run it is on), the lowest-numbered pod first among
+equals. With idle pods that is one run per pod, the baseline included; a pod gets a second run only when
+there are more runs than pods. A pod that is unreachable or not set up is left out.
+
+**Same mazes on every pod.** Each pod builds its own copy of the maze dataset, so the copies have to be
+identical for a grafted run on one pod to be comparable with the baseline on another. maze-dataset's
+parallel generator (what `train.py` uses by default) does not give that: its mazes depend on the number
+of CPU cores and on process scheduling, and differ from one run to the next even on one machine. The
+dashboard's worker therefore passes `--gen_reproducible True`, which builds the dataset with
+`maze/core/mazegen.py` (mazes seeded per block of 1,024 from the seed and the block number; checked by
+`maze/core/tests/test_mazegen.py`), and keeps it in `/workspace/data/reproducible`, apart from datasets
+built the old way. Every run also records the sha256 of its dataset's contents; the Runs tab compares
+them per training setup and says "Same mazes", or "DIFFERENT MAZES" with the pods and runs concerned (the
+Results tab repeats the warning). A difference can still happen if pods have different maze-dataset,
+numpy or Python versions.
+
+Runs that are already done (on any pod, or saved in `local/results/` from an earlier one) or under way
 are skipped; delete a run's file in `local/results/` to train it again on a new pod. The ticks and settings are remembered in
 the browser.
 
-**Runs.** The queue on the pod: state and progress of every run, the pod log, *Stop all*. Runs train one
-after another in the tmux session `dash` on the pod, so they keep going if this page, the server or your
+**Runs.** The queues on the pods: which pod has each run, its state and progress, the pod logs, *Cancel
+runs* (on every pod). On each pod, runs train one
+after another in the tmux session `dash`, so they keep going if this page, the server or your
 computer is closed. After each training run, `eval_ckpts.py` scores its checkpoints (steps 0, 100, 200,
 400, then every *Checkpoint every* steps, and the final model).
 
 *When the runs finish* (on the Runs tab) has three settings.
 
-1. **Nothing.** The pod keeps running.
-2. **Save the results to my Downloads folder, then stop the pod.** `server.py` watches the queue; once it
+With several pods each pod is handled on its own, when its own queue has drained.
+
+1. **Nothing.** The pods keep running.
+2. **Save the results to my Downloads folder, then stop the pod.** `server.py` watches each pod's queue; once it
    has drained it copies every finished run folder (`/workspace/dash/runs/<id>/`: logs,
    `train_loss.csv`, `eval/metrics.json`, and optionally the model files) to `Downloads/maze-runs/<id>/`,
    then stops the pod by running `runpodctl pod stop $RUNPOD_POD_ID` on it. The two buttons do the same
@@ -91,12 +119,12 @@ the tab keeps working after the pod is deleted.
 | `pod/queue.sh` | pod side: run queued jobs in order |
 | `pod/finish.sh`, `pod/upload.py` | pod side: when the queue is empty, upload results to W&B, check them, shut the pod down |
 | `pod/report.py` | pod side: status + scores as JSON |
-| `local/` | git-ignored: `pod.json` (pod address), `auto.json` (when-finished setting), `results/` (score cache), askpass wrapper script |
+| `local/` | git-ignored: `pods.json` (pod addresses; an older `pod.json` is read as pod 1), `auto.json` (when-finished setting), `results/` (score cache), askpass wrapper script |
 
 On the pod everything the dashboard writes is under `/workspace/dash/` (`runs/<id>/train.log`,
-`eval.log`, `state`; `STATUS`; `queue.txt`). Datasets go to `/workspace/data` and eval sets to
-`/workspace/evalsets`, the same places `maze/paper/codes/worker.sh` uses, so an existing 2M-maze
-dataset on the volume is reused.
+`eval.log`, `state`, `dataset.sha256`; `STATUS`; `queue.txt`). Datasets go to `/workspace/data/reproducible`
+(not `/workspace/data`, where `maze/paper/codes/worker.sh` keeps datasets that differ from machine to
+machine; those are not reused) and eval sets to `/workspace/evalsets`.
 
 ## Notes
 

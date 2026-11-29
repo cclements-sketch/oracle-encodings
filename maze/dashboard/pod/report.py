@@ -7,7 +7,8 @@
   setup    has "Set up pod" completed since this pod last started (marker on the container disk, which a
            pod stop wipes together with the installed packages)
 
-  jobs     {id: {state, progress "iter i/n loss=x", n_steps, rows}}   one per /workspace/dash/runs/<id>
+  jobs     {id: {state, progress "iter i/n loss=x", n_steps, rows, dataset}}   one per /workspace/dash/runs/<id>
+           dataset = sha256 of the maze dataset the run trains on (worker.sh; "" until it is built)
            rows = eval_ckpts.py's metrics.json rows (written checkpoint by checkpoint, so partial while scoring)
            n_steps = training steps taken (lines of train_loss.csv): the x position of the final checkpoint
   wandb_key   does the pod have a Weights & Biases key        finish_conf  the pod's finish.conf lines
@@ -47,7 +48,11 @@ def clean(x):  # NaN (len_ratio before anything is solved) is not valid JSON
 
 def job(d):
     out = {"state": (d / "state").read_text().strip() if (d / "state").exists() else "queued",
-           "progress": "", "n_steps": None, "rows": []}
+           "progress": "", "n_steps": None, "rows": [], "dataset": ""}
+    try:
+        out["dataset"] = (d / "dataset.sha256").read_text().strip()[:64]
+    except OSError:
+        pass
     hits = re.findall(r"iter \d+/\d+ loss=[0-9.]+", tail(d / "train.log"))
     if hits:
         out["progress"] = hits[-1]

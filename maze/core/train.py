@@ -38,8 +38,9 @@ Feature code (maze/core/onion.py), orthogonal to everything above:
   --inject-code solpath                     maze/core/codes_solpath.py: marks the
                                             coordinate tokens on the solution path,
                                             rotated by their step along it (gives
-                                            the model the answer; ignores
-                                            --inject-start)
+                                            the model the answer; always starts at
+                                            <ADJLIST_START>, so the adjacency list
+                                            is marked too -- no --inject-start)
 
 New flags (no effect on the maths):
   --compile / --no-compile      torch.compile the model (default on, falls back
@@ -78,12 +79,14 @@ from maze.core.data import (
     PretokDataset,
     collate_pretok,
     dummify_pretok,
+    pretok_fingerprint,
     pretokenize,
 )
+from maze.core.mazegen import generate_reproducible
 from maze.core.injection import INJECT_MODES, InjectionRuntime, MazeInjector
 from maze.core.model import injection_delta
 from maze.core.onion import LAYOUTS, OnionInjector
-from maze.core.graft import GraftInjector, make_code
+from maze.core.graft import GraftInjector, default_start, make_code
 from maze.core.tl_bridge import ZanjExporter, save_torch_ckpt, tl_to_torch
 
 PRECISIONS = ("fp32-tf32", "bf16")
@@ -131,10 +134,14 @@ def main(
     loss_csv: bool = True,           # write every step's loss to <run>/train_loss.csv
     inject_code: str = "edge",       # edge | onion-checker | onion-full | vertex | degree | ego | manhattan | compass | solpath | axdeg | axdeg1h
     onion_base: float = 2.0,
-    inject_start: str = "adjlist_end",  # adjlist_end | origin_end (graft codes only; see maze/core/graft.py)
+    inject_start: str | None = None,  # adjlist_end | origin_end (graft codes only; see maze/core/graft.py). None = the code's own
+                                      # default: adjlist_end, except solpath -> adjlist_start (its only rule; nothing else has it)
     epochs: int = 1,                 # passes over the pretok set (reshuffled each pass; step counter continues)
     init_from: str | None = None,    # run dir: warm-start model + injector from its model.final.pt / injector.final.pt
     tag_suffix: str = "",            # appended to the run tag (e.g. "-cont1" for a continuation run)
+    gen_reproducible: bool = False,  # build a missing dataset with maze/core/mazegen.py: the same mazes on every machine
+                                     # (the default, maze-dataset's parallel generator, gives other mazes on every run).
+                                     # Use a dataset_base_path of its own: an existing pretok file is reused as it is.
 ):
     assert inject in ("none", "fixed", "trainable")
     assert feature_mode == "complete", "fast pipeline implements complete mode"
@@ -147,6 +154,10 @@ def main(
         or inject_code in GRAFT_CODES, f"unknown inject code: {inject_code}"
     if inject_code == "edge-oe":
         inject_code, inject_start = "edge", "origin_end"
+    if inject_start is None:
+        inject_start = default_start(inject_code)
+    assert (inject_start == "adjlist_start") == (inject_code == "solpath"), \
+        "solpath starts at <ADJLIST_START> (leave --inject_start out) and is the only code that does"
     assert inject_code == "edge" or inject != "none", "a feature code needs a graft"
     assert inject_start == "adjlist_end" or inject_code in GRAFT_CODES or inject_code == "edge", "--inject_start needs a graft code"
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -162,8 +173,8 @@ def main(
         variant = f"dummy-{variant}"
     if inject_code != "edge":
         variant = f"{inject_code}-{variant}"
-    if inject_start != "adjlist_end":
-        variant = f"{variant}-oe"   # origin_end timing
+    if inject_start == "origin_end":
+        variant = f"{variant}-oe"   # origin_end timing (solpath's adjlist_start is its only rule: no suffix)
     tag = (
         ("fast-baseline" + ("-dummy" if dummy_data else ""))
         if inject == "none"
@@ -195,10 +206,15 @@ def main(
     # dataset: the raw zanj is only needed to (re)build the pretok cache
     pretok_path = Path(dataset_base_path) / f"pretok-{dataset_cfg.to_fname()}.pt"
     if not pretok_path.exists():
-        dataset = MazeDataset.from_config(
-            cfg=dataset_cfg, do_generate=True,
-            local_base_path=dataset_base_path, verbose=True, gen_parallel=True,
-        )
+        if gen_reproducible:
+            print("generating mazes (reproducible: maze/core/mazegen.py)...")
+            Path(dataset_base_path).mkdir(parents=True, exist_ok=True)
+            dataset = generate_reproducible(dataset_cfg, verbose=True)
+        else:
+            dataset = MazeDataset.from_config(
+                cfg=dataset_cfg, do_generate=True,
+                local_base_path=dataset_base_path, verbose=True, gen_parallel=True,
+            )
         print("pretokenizing...")
         pretokenize(
             dataset, cfg.maze_tokenizer, vocab, pretok_path,
@@ -216,6 +232,7 @@ def main(
         pretok_path = dummy_path
     if pretok_only:
         print(f"pretok ready: {pretok_path}")
+        print(f"dataset sha256: {pretok_fingerprint(pretok_path)}")   # what the dashboard compares across pods
         return
     pretok = PretokDataset(pretok_path)
     # exclude the tail val_size mazes from training: they are the probe set

@@ -7,6 +7,9 @@ in seconds:
      target, path) carries the rotation features of its step and +1 if its cell
      is on the solution, zeros and -1 if not; every other token and padding 0.
      The solution is recomputed in plain Python.
+  1b. timing: the code's start rule is adjlist_start without being asked for,
+     the two other rules are rejected (and adjlist_start is rejected by the
+     other codes), and a checkpoint loads with adjlist_start whatever it says
   2. step == features, token by token, from prefixes that contain the origin
      and target; a prefix without them gives a silent graft
   3. edited mazes: an extra connection (several shortest paths) and a cut
@@ -28,13 +31,14 @@ _sys.path.insert(0, str(next(
 
 import math  # noqa: E402
 import random  # noqa: E402
+import tempfile  # noqa: E402
 
 import torch  # noqa: E402
 
 from maze.core.codes_solpath import SolPathCode  # noqa: E402
 from maze.core.graft import (  # noqa: E402
-    ADJLIST_END, ORIGIN_END, ORIGIN_START, PATH_START, TARGET_END, TARGET_START,
-    GraftInjector, make_code,
+    ADJLIST_END, ADJLIST_START, ORIGIN_END, ORIGIN_START, PATH_START, TARGET_END, TARGET_START,
+    GraftInjector, default_start, load_injector, make_code, start_positions,
 )
 
 N = 6
@@ -109,7 +113,7 @@ def make_row(wander: bool):
     assert path[0] == origin and path[-1] == goal and len(path) == steps[goal] + 1
     if wander:
         path = [origin] + [rnd.choice(CELLS) for _ in range(rnd.randint(1, 12))]
-    adj = [0]                                          # <ADJLIST_START>
+    adj = [ADJLIST_START]
     for e in rnd.sample(sorted(edges, key=sorted), len(edges)):
         a, b = rnd.sample(sorted(e), 2)
         adj += [tok_of[a], CONNECTOR, tok_of[b], SEMI]
@@ -162,8 +166,35 @@ for b, r in enumerate(rows):                           # the k-th path token of 
         first = r["end_pos"] + 8                       # ADJLIST_END .. PATH_START is 8 tokens
         for k in range(len(r["toks"]) - 1 - first):
             assert torch.allclose(feats[b, first + k], want_row({0: k}, 0), atol=1e-6), (b, k)
-other = make_code("solpath", N, start="origin_end", id_to_coord=id_to_coord)
-assert torch.equal(other.features(tokens, mask, conn, end_pos), feats), "`start` must not change this code"
+
+# 1b: timing -- one start rule, adjlist_start, used without being asked for
+assert code.start == "adjlist_start" and SolPathCode.start_rules == ("adjlist_start",)
+assert default_start("solpath") == "adjlist_start" and default_start("ego") == "adjlist_end"
+assert make_code("solpath", N, start="adjlist_start", id_to_coord=id_to_coord).start == "adjlist_start"
+for name, bad in (("solpath", "adjlist_end"), ("solpath", "origin_end"),
+                  ("ego", "adjlist_start"), ("manhattan", "adjlist_start"), ("compass", "adjlist_start")):
+    try:
+        make_code(name, N, start=bad, id_to_coord=id_to_coord)
+    except AssertionError:
+        continue
+    raise AssertionError(f"{name} accepted start={bad}")
+assert bool((tokens[:, 0] == ADJLIST_START).all())     # the start token is position 0 ...
+assert torch.equal(start_positions(tokens, end_pos, "adjlist_start"), torch.zeros_like(end_pos))
+for b, r in enumerate(rows):                           # ... so the adjacency list is marked
+    assert float(feats[b, 1:r["end_pos"]].abs().sum()) > 0, "the adjacency list is not marked"
+for b in range(8):                                     # an empty prefix has not seen the start token; its first token is it
+    state = code.init_state(tokens[b:b + 1, :0], torch.ones(1, 0, dtype=torch.long), conn[b:b + 1], end_pos[b:b + 1])
+    assert not bool(state["active"].any()), b
+    _, state = code.step(state, tokens[b:b + 1, 0])
+    assert bool(state["active"].all()), b
+ckpt = GraftInjector(code, 64, norm_match=code.expected_sq_norm()).state_for_ckpt()
+assert ckpt["start"] == "adjlist_start"
+for saved in ("adjlist_start", "adjlist_end", "origin_end"):   # the last two: files from before this code followed `start`
+    with tempfile.TemporaryDirectory() as tmp:
+        torch.save(dict(ckpt, start=saved), f"{tmp}/injector.final.pt")
+        back = load_injector(f"{tmp}/injector.final.pt")
+    assert back.code.start == "adjlist_start" and torch.equal(back.code.features(tokens, mask, conn, end_pos), feats), saved
+print("timing OK: adjlist_start only")
 
 # 2: step == features from prefixes that contain the origin and target tokens
 for b, r in enumerate(rows[:16]):

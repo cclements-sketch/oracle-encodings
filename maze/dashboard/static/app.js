@@ -8,12 +8,20 @@ const STATE_LABEL = {
   queued: "Queued", testing: "Checking code", dataset: "Building dataset", training: "Training",
   evaluating: "Scoring checkpoints", done: "Done",
 };
-const START_LABEL = { ae: "<ADJLIST_END>", oe: "<ORIGIN_END>" };
+const START_LABEL = { ae: "<ADJLIST_END>", oe: "<ORIGIN_END>", as: "<ADJLIST_START>" };
 
 let codes = [];        // experiments found in maze/core/codes_*.py
 let jobs = {};         // id -> job view from the server
-let pod = null;        // last /api/sync answer
+let pod = null;        // last /api/sync answer: .pods has one entry per pod with an address, the rest is all of them together
+let podsCfg = [];      // the pod slots (server.py load_pods): one {host, port, user, key} per slot, host "" = unused
+let slot = 0;          // the slot shown on the Pod tab
+const slotKind = {};   // slot -> "ok" | "bad" | "busy": the colour of its dot
+const hasPods = () => podsCfg.some((p) => p.host);
+const podLabel = (i) => `Pod ${i + 1}`;
+const podList = (ps) => ps.map((p) => podLabel(p.pod)).join(", ");
+const readyPods = () => (pod && pod.pods ? pod.pods.filter((p) => p.reachable && p.setup) : []);
 let pollTimer = null;
+let datasets = [];     // server.py dataset_check(): per training setup, the dataset fingerprints of its runs
 
 function el(tag, props = {}, ...children) {
   const node = document.createElement(tag);
@@ -43,21 +51,27 @@ async function request(path, body) {
   if (!res.ok) {
     const err = new Error(data.error || "Request failed");
     err.needPassphrase = data.need === "passphrase";
+    err.pod = data.pod;        // whose key is locked
     throw err;
   }
   return data;
 }
 // Any call can come back "the ssh key is locked".  Then ask for the passphrase and run the call again.
 // quiet: for automatic refreshes after the user has already said Cancel -- do not ask again.
+// Each pod has its own passphrase (pods that use the same key file share one), so one call may ask several times.
 let declined = false;
+let unlocked = new Set();      // pods whose passphrase the server holds
 async function api(path, body, { quiet = false } = {}) {
-  try { return await request(path, body); } catch (e) {
-    if (!e.needPassphrase || (quiet && declined)) throw e;
-    await unlock(e.message);
-    return request(path, body);
+  for (let asked = 0; ; asked++) {
+    try { return await request(path, body); } catch (e) {
+      if (!e.needPassphrase || (quiet && declined) || asked >= 2 * podsCfg.length) throw e;
+      await unlock(e.message, e.pod);
+    }
   }
 }
-function unlock(why) {
+function unlock(why, forPod) {
+  const at = Number.isInteger(forPod) ? forPod : slot;
+  $("unlock-title").textContent = `SSH key passphrase for pod ${at + 1}`;
   const dlg = $("unlock");
   if (dlg.open) return Promise.reject(new Error("Waiting for the passphrase."));
   $("unlock-why").textContent = why;
@@ -82,8 +96,8 @@ function unlock(why) {
       $("unlock-ok").disabled = true;
       say("unlock-msg", "Checking…");
       try {
-        await request("/api/passphrase", { passphrase: $("unlock-pass").value });
-        declined = false; $("btn-forget").hidden = false;
+        unlocked = new Set((await request("/api/passphrase", { passphrase: $("unlock-pass").value, pod: at })).unlocked);
+        declined = false; renderSlots();
         done(resolve);
       } catch (e) {
         say("unlock-msg", e.message, "bad");
@@ -120,6 +134,33 @@ function setPodState(kind, text) {
 function fillConfig(cfg) {
   for (const k of ["host", "port", "user", "key"]) $(k).value = cfg[k] || "";
 }
+// one button per pod slot; the form below it edits the slot that is pressed
+function renderSlots() {
+  const box = $("podpick");
+  box.replaceChildren();
+  podsCfg.forEach((p, i) => {
+    const b = el("button", {
+      type: "button", class: "slot " + (p.host ? (slotKind[i] || "") : "empty"), "aria-pressed": String(i === slot),
+      title: p.host ? `${p.user ? p.user + "@" : ""}${p.host}${p.port ? " port " + p.port : ""}` : "No address yet",
+    }, el("span", { class: "dot" }), el("span", { text: podLabel(i) }));
+    b.addEventListener("click", () => showSlot(i));
+    box.append(b);
+  });
+  const used = !!(podsCfg[slot] && podsCfg[slot].host);
+  $("btn-save").textContent = `Save and test pod ${slot + 1}`;
+  $("btn-remove").hidden = !used;
+  $("btn-forget").hidden = !unlocked.has(slot);
+  $("btn-forget").textContent = `Forget pod ${slot + 1}'s passphrase`;
+  $("btn-setup-one").textContent = `Set up pod ${slot + 1} only`;
+  $("btn-setup-one").hidden = !used || podsCfg.filter((p) => p.host).length < 2;
+}
+function showSlot(i) {
+  slot = i;
+  fillConfig(podsCfg[i] || {});
+  $("paste").value = "";
+  say("pod-msg", "");
+  renderSlots();
+}
 $("paste").addEventListener("input", () => {
   // "ssh root@1.2.3.4 -p 22045 -i ~/.ssh/id_ed25519" -> the four fields
   const tok = $("paste").value.trim().match(/"[^"]*"|\S+/g) || [];
@@ -133,39 +174,60 @@ $("paste").addEventListener("input", () => {
   }
 });
 $("btn-save").addEventListener("click", async () => {
-  const cfg = { host: $("host").value, port: $("port").value, user: $("user").value, key: $("key").value };
+  const at = slot;
+  const cfg = { pod: at, host: $("host").value, port: $("port").value, user: $("user").value, key: $("key").value };
+  if (!cfg.host.trim()) { say("pod-msg", "Fill in the host first.", "bad"); return; }
   say("pod-msg", "Connecting…");
   setPodState("busy", "Connecting…");
+  let saved = false;
   try {
-    await api("/api/config", cfg);
-    const t = await api("/api/test", {});
+    const r = await api("/api/config", cfg);
+    podsCfg = r.pods; unlocked = new Set(r.unlocked);
+    saved = true;
+    slotKind[at] = "busy"; renderSlots();
+    const t = await api("/api/test", { pod: at });
     const gpu = t.gpu.join(", ") || "no GPU reported";
-    say("pod-msg", `Connected to ${t.hostname} (${gpu}). ` +
-      (t.setup ? "The pod is set up." : "Next: set up the pod."), "ok");
-    setPodState("ok", t.setup ? "Pod connected" : "Pod connected, not set up");
+    say("pod-msg", `${podLabel(at)} is connected: ${t.hostname} (${gpu}). ` +
+      (t.setup ? "It is set up." : "Next: set it up."), "ok");
+    slotKind[at] = "ok";
   } catch (e) {
     say("pod-msg", e.message, "bad");
-    setPodState("bad", "Pod unreachable");
+    if (saved) slotKind[at] = "bad";
   }
+  renderSlots();
+  sync();     // the header counts every pod
+});
+$("btn-remove").addEventListener("click", async () => {
+  if (!confirm(`Forget pod ${slot + 1}'s address? The pod itself is not touched: anything running on it keeps running.`)) return;
+  try {
+    const r = await api("/api/config", { pod: slot, host: "" });
+    podsCfg = r.pods; unlocked = new Set(r.unlocked);
+    delete slotKind[slot];
+    showSlot(slot);
+    say("pod-msg", `${podLabel(slot)} removed.`);
+    sync();
+  } catch (e) { say("pod-msg", e.message, "bad"); }
 });
 $("btn-forget").addEventListener("click", async () => {
-  try { await request("/api/passphrase", {}); } catch (e) { say("pod-msg", e.message, "bad"); return; }
-  $("btn-forget").hidden = true;
-  say("pod-msg", "Passphrase forgotten. You will be asked again next time the pod is contacted.");
+  try { unlocked = new Set((await request("/api/passphrase", { pod: slot })).unlocked); } catch (e) { say("pod-msg", e.message, "bad"); return; }
+  renderSlots();
+  say("pod-msg", `Pod ${slot + 1}'s passphrase forgotten. You will be asked again next time that pod is contacted.`);
 });
-$("btn-setup").addEventListener("click", async () => {
+async function setUp(only) {       // only: one slot, or undefined for every pod with an address
   try {
-    await api("/api/setup", { wandb_key: $("wandb").value });
+    await api("/api/setup", { wandb_key: $("wandb").value, ...(only === undefined ? {} : { pods: [only] }) });
     $("wandb").value = "";
     watchTask();
   } catch (e) { say("setup-msg", e.message, "bad"); }
-});
+}
+$("btn-setup").addEventListener("click", () => setUp());
+$("btn-setup-one").addEventListener("click", () => setUp(slot));
 async function watchTask() {
   let t;
   try { t = await api("/api/task"); } catch (e) { say("setup-msg", e.message, "bad"); return; }
   renderTask(t);
   if (t.running) setTimeout(watchTask, 1500);
-  else if (t.ok) { setPodState("ok", "Pod connected"); sync(); }
+  else sync();
 }
 function renderTask(t) {
   if (!t.name) return;
@@ -173,18 +235,19 @@ function renderTask(t) {
   log.hidden = false;
   log.textContent = t.lines.join("\n");
   log.scrollTop = log.scrollHeight;
-  $("btn-setup").disabled = t.running;
+  $("btn-setup").disabled = $("btn-setup-one").disabled = t.running;
   if (t.running) say("setup-msg", "Setting up…");
   else say("setup-msg", t.ok ? "Setup finished. Go to Select." : "Setup failed. See the log below.", t.ok ? "ok" : "bad");
 }
 
 // ------------------------------------------------------------------------------------- select tab
 // Which experiments are ticked, and the settings, are remembered in this browser between visits.
-const SETTING_IDS = ["grid", "seed", "epochs", "n_mazes", "ckpt_every", "mode", "start"];
+const SETTING_IDS = ["grid", "seed", "epochs", "n_mazes", "ckpt_every", "mode"];
 let picked = new Set();
+let starts = {};       // code name -> "Graft starts at" choice made in its row (ae | oe | as)
 function remember() {
   try {
-    const keep = { picked: [...picked], baseline: $("baseline").checked };
+    const keep = { picked: [...picked], baseline: $("baseline").checked, starts };
     for (const id of SETTING_IDS) keep[id] = $(id).value;
     localStorage.setItem("maze-dashboard-selection", JSON.stringify(keep));
   } catch (e) { /* storage unavailable: the selection just lasts until the page is closed */ }
@@ -195,21 +258,26 @@ function recall() {
     if (!keep) return;
     const runnable = new Set(codes.filter((c) => c.wired).map((c) => c.name));
     picked = new Set((keep.picked || []).filter((n) => runnable.has(n)));
+    if (keep.starts && typeof keep.starts === "object") starts = { ...keep.starts };
     for (const id of SETTING_IDS) if (keep[id] !== undefined && keep[id] !== "") $(id).value = keep[id];
     $("baseline").checked = keep.baseline !== false;
   } catch (e) { /* ignore a damaged entry */ }
 }
+// the starts a code can be run with (server.py discover_codes: ["ae", "oe"], solpath ["as"]) and the one chosen in its row
+const startsFor = (code) => (codes.find((c) => c.name === code) || {}).starts || ["ae", "oe"];
+const startOf = (code) => startsFor(code).includes(starts[code]) ? starts[code] : startsFor(code)[0];
 function settings() {
   return {
     codes: codes.filter((c) => picked.has(c.name)).map((c) => c.name),
     grid: +$("grid").value, seed: +$("seed").value, epochs: +$("epochs").value,
     n_mazes: +$("n_mazes").value, ckpt_every: +$("ckpt_every").value,
-    mode: $("mode").value, start: $("start").value, baseline: $("baseline").checked,
+    mode: $("mode").value, baseline: $("baseline").checked,
+    starts: Object.fromEntries(codes.map((c) => [c.name, startOf(c.name)])),
   };
 }
 // run ids, as server.py builds them
 const groupOf = (s) => `g${s.grid}-s${s.seed}-n${s.n_mazes}-e${s.epochs}`;
-const runId = (s, code) => code === "base" ? `${groupOf(s)}-base` : `${groupOf(s)}-${code}-${s.mode}-${s.start}`;
+const runId = (s, code) => code === "base" ? `${groupOf(s)}-base` : `${groupOf(s)}-${code}-${s.mode}-${s.starts[code]}`;
 // a run known only from this computer's saved results counts if it finished; anything else there is stale
 const kindOf = (j) => !j || (!j.on_pod && j.state !== "done") ? "none"
   : ACTIVE.includes(j.state) ? "active" : j.state.startsWith("failed") ? "failed" : j.state;
@@ -231,14 +299,20 @@ function renderSelect() {
     box.disabled = !c.wired;
     const toggle = (on) => { on ? picked.add(c.name) : picked.delete(c.name); remember(); renderSelect(); };
     box.addEventListener("change", () => toggle(box.checked));
+    const startSel = el("select", { "aria-label": "Graft starts at, for " + c.name });
+    for (const st of startsFor(c.name)) startSel.append(el("option", { value: st, text: START_LABEL[st] }));
+    startSel.value = startOf(c.name);
+    startSel.disabled = !c.wired;
+    startSel.addEventListener("change", () => { starts[c.name] = startSel.value; remember(); renderSelect(); });
     const row = el("tr", { class: (c.wired ? "" : "off") + (picked.has(c.name) ? " picked" : "") },
       el("td", {}, box),
       el("td", {}, el("span", { class: "name", text: c.name })),
       el("td", { class: "desc", text: c.wired ? c.summary
         : "Not listed in GRAFT_CODES in maze/core/train.py, so the trainer will not accept it yet." }),
       el("td", { class: "file", text: c.file.replace("maze/core/", "") }),
+      el("td", { class: "start" }, startSel),
       el("td", {}, c.wired ? statusBadge(jobs[runId(s, c.name)]) : el("span", { class: "muted", text: "Unavailable" })));
-    if (c.wired) row.addEventListener("click", (ev) => { if (ev.target !== box) toggle(!picked.has(c.name)); });
+    if (c.wired) row.addEventListener("click", (ev) => { if (ev.target !== box && !startSel.contains(ev.target)) toggle(!picked.has(c.name)); });
     body.append(row);
   }
   $("codes").hidden = !codes.length;
@@ -254,7 +328,7 @@ function renderSelect() {
     : willSkip(base) ? `already ${kindOf(base) === "done" ? "trained" : "under way"}, will be reused` : "will be retrained";
   const rows = [];
   if (s.baseline) rows.push({ what: "Ungrafted baseline", j: base });
-  for (const name of s.codes) rows.push({ what: `${name}, ${s.mode}, from ${START_LABEL[s.start]}`, j: jobs[runId(s, name)] });
+  for (const name of s.codes) rows.push({ what: `${name}, ${s.mode}, from ${START_LABEL[s.starts[name]]}`, j: jobs[runId(s, name)] });
   const plan = $("plan");
   plan.replaceChildren();
   let toRun = 0;
@@ -267,7 +341,10 @@ function renderSelect() {
   }
   if (!rows.length) plan.append(el("li", { class: "skip", text: "Nothing selected. Tick one or more experiments above." }));
   const perEpoch = Math.max(0, Math.floor((s.n_mazes - 100) / 256));   // train.py: val_size 100, batch 256, drop_last
-  $("steps-hint").textContent = `${num(perEpoch * s.epochs)} training steps per run (batch size 256). Runs train one after another.`;
+  const nReady = readyPods().length;
+  $("steps-hint").textContent = `${num(perEpoch * s.epochs)} training steps per run (batch size 256). ` + (nReady > 1
+    ? `The runs are spread over the ${nReady} pods that are set up: one run per pod, a second one only when there are more runs than pods. A pod trains its runs one after another.`
+    : "Runs train one after another.");
   $("btn-launch").textContent = toRun ? `Run ${toRun} on pod` : "Run selected on pod";
   $("btn-launch").disabled = toRun === 0;
 }
@@ -288,7 +365,7 @@ $("btn-launch").addEventListener("click", async () => {
   try {
     const r = await api("/api/launch", settings());
     const parts = [];
-    if (r.queued.length) parts.push(`Queued ${r.queued.length} run${r.queued.length === 1 ? "" : "s"}.`);
+    if (r.queued.length) parts.push(`Queued ${r.queued.length} run${r.queued.length === 1 ? "" : "s"} on ${r.pods.length === 1 ? podLabel(r.pods[0]).toLowerCase() : r.pods.length + " pods"}.`);
     if (r.skipped.length) parts.push(`${r.skipped.length} already done or in progress.`);
     say("launch-msg", "");
     say("runs-msg", parts.join(" ") || "Nothing to queue.", "ok");
@@ -299,7 +376,7 @@ $("btn-launch").addEventListener("click", async () => {
 // ------------------------------------------------------------------------------------- runs tab
 $("btn-refresh").addEventListener("click", () => sync(false));
 $("btn-stop").addEventListener("click", async () => {
-  if (!confirm("Cancel the run in progress and clear the queue on the pod? Finished runs are kept, and the pod stays on.")) return;
+  if (!confirm("Cancel the runs in progress and clear the queue on every pod? Finished runs are kept, and the pods stay on.")) return;
   try { await api("/api/stop", {}); say("runs-msg", ""); } catch (e) { say("runs-msg", e.message, "bad"); }
   sync();
 });
@@ -311,9 +388,9 @@ $("btn-resume").addEventListener("click", async () => {
 // "When the runs finish".  download-stop is done by server.py, upload-terminate by the pod itself.
 let finish = null;
 const FINISH_EXPLAIN = {
-  "none": () => "The pod keeps running (and billing) until you stop it.",
-  "download-stop": (f) => `Saved to ${f.dir}, one folder per run. server.py on this computer does this, so keep it running and the computer awake; the page itself can be closed. The pod is stopped, not deleted: /workspace is kept (RunPod still bills its storage), installed packages are not, so run Set up pod again after restarting it.`,
-  "upload-terminate": () => "The pod does this itself, so your computer can be off. Each finished run is uploaded to your W&B project maze-dashboard-results and read back to check it. Only then is the pod terminated, which deletes the pod and everything on it, including the generated maze dataset. If the upload fails or cannot be checked, the pod is stopped instead and the results stay on /workspace. Afterwards use Get results from W&B below. The free W&B plan has a storage limit, so leave the model files out if you run many experiments.",
+  "none": () => "The pods keep running (and billing) until you stop them.",
+  "download-stop": (f) => `Each pod is saved and stopped as soon as its own runs have finished. Saved to ${f.dir}, one folder per run. server.py on this computer does this, so keep it running and the computer awake; the page itself can be closed. The pod is stopped, not deleted: /workspace is kept (RunPod still bills its storage), installed packages are not, so run Set up pod again after restarting it.`,
+  "upload-terminate": () => "Each pod does this itself when its own runs have finished, so your computer can be off. Each finished run is uploaded to your W&B project maze-dashboard-results and read back to check it. Only then is the pod terminated, which deletes the pod and everything on it, including the generated maze dataset. If the upload fails or cannot be checked, the pod is stopped instead and the results stay on /workspace. Afterwards use Get results from W&B below. The free W&B plan has a storage limit, so leave the model files out if you run many experiments.",
 };
 function renderFinish(f) {
   if (!f) return;
@@ -326,9 +403,11 @@ function renderFinish(f) {
   $("btn-save-now").disabled = $("btn-stop-pod").disabled = $("btn-wandb-fetch").disabled = f.busy;
   // the pod can only upload with a key, and only shuts itself down if it was told to
   let warn = "";
-  if (f.mode === "upload-terminate" && pod && pod.reachable && pod.setup) {
-    if (!pod.wandb_key) warn = "This pod has no W&B key, so it cannot upload: it would stop instead of terminating. Run Set up pod on the Pod tab with your key.";
-    else if (!pod.pod_conf.includes("MODE=upload-terminate")) warn = "The pod has not received this setting yet. Change it again or start runs to send it.";
+  if (f.mode === "upload-terminate") {
+    const ready = readyPods();
+    const noKey = ready.filter((p) => !p.wandb_key), unsent = ready.filter((p) => !p.pod_conf.includes("MODE=upload-terminate"));
+    if (noKey.length) warn = `${podList(noKey)} ${noKey.length === 1 ? "has" : "have"} no W&B key, so ${noKey.length === 1 ? "it" : "they"} cannot upload and would stop instead of terminating. Run Set up on the Pod tab with your key.`;
+    else if (unsent.length) warn = `${podList(unsent)} ${unsent.length === 1 ? "has" : "have"} not received this setting yet. Change it again or start runs to send it.`;
   }
   if (f.push_error) warn = "Saved here, but " + f.push_error + ". It is sent again when you start runs.";
   $("finish-warn").textContent = warn;
@@ -344,7 +423,7 @@ function renderFinish(f) {
 async function setFinish() {
   const mode = $("finish-mode").value;
   if (mode === "upload-terminate" && (!finish || finish.mode !== mode) && !confirm(
-    "When the runs finish, the pod will upload the results to Weights & Biases and then TERMINATE itself. " +
+    "When its runs finish, each pod will upload its results to Weights & Biases and then TERMINATE itself. " +
     "Terminating deletes the pod and everything on it. Continue?")) { renderFinish(finish); return; }
   try {
     renderFinish(await api("/api/finish", { mode, models: $("finish-models").checked, train_online: $("finish-online").checked }));
@@ -355,8 +434,8 @@ for (const id of ["finish-mode", "finish-models", "finish-online"]) $(id).addEve
 async function finishNow(stop) {
   const going = pod && (pod.running || pod.queue.length);
   if (stop && !confirm(going
-    ? "Runs are still going. Stopping the pod now ends them; unfinished runs are lost. Save what is finished and stop the pod?"
-    : "Save the results to Downloads and stop the pod?")) return;
+    ? "Runs are still going. Stopping every pod now ends them; unfinished runs are lost. Save what is finished and stop every pod?"
+    : "Save the results to Downloads and stop every pod?")) return;
   try {
     renderFinish(await api("/api/finish/now", { stop, force: stop }));
     sync();
@@ -376,10 +455,23 @@ async function watchFinish() {      // the pod may be gone, so poll the server d
   try { s = await api("/api/state"); } catch (e) { return; }
   renderFinish(s.finish);
   if (s.finish.busy) { setTimeout(watchFinish, 2000); return; }
+  if (!pod) datasets = s.datasets || [];
   jobs = { ...s.jobs, ...Object.fromEntries(Object.entries(jobs).filter(([, j]) => j.on_pod)) };
   renderSelect(); renderResults();
 }
 
+// Runs are only comparable if they trained on the same mazes.  Every pod builds its own copy of the dataset,
+// so the fingerprints the pods report are compared here: one line per training setup.
+function renderDataCheck() {
+  const box = $("data-check");
+  const where = (runs) => runs.map((r) => (r.pod === null || r.pod === undefined ? "" : podLabel(r.pod) + " ") + r.id.replace(/^g\d+-s\d+-n\d+-e\d+-/, "")).join(", ");
+  const lines = datasets.map((d) => d.same
+    ? `Same mazes: the ${d.sets[0].runs.length} run${d.sets[0].runs.length === 1 ? "" : "s"} of ${groupLabel(d.group)} report dataset ${d.sets[0].sha.slice(0, 12)}.`
+    : `DIFFERENT MAZES in ${groupLabel(d.group)}: ` + d.sets.map((s) => `dataset ${s.sha.slice(0, 12)} (${where(s.runs)})`).join(" vs ") + ". These runs are not comparable.");
+  box.replaceChildren(...lines.map((t) => el("span", { text: t })));
+  box.className = "msg datacheck " + (datasets.some((d) => !d.same) ? "bad" : "ok");
+  box.hidden = !lines.length;
+}
 function describe(j) {
   if (j.code === "base") return "ungrafted baseline";
   return `${j.code}, ${j.mode}, from ${START_LABEL[j.start]}`;
@@ -398,6 +490,7 @@ function renderJobs() {
     if (k === "failed") progress = j.state.replace(/^failed: /, "").replace(/^[^:]+: /, "");
     if (k === "done") progress = `${j.series.length} checkpoints scored` + (pod && pod.uploaded.includes(j.id) ? ", uploaded to W&B" : "");
     body.append(el("tr", {},
+      el("td", { text: j.pod === undefined ? "" : podLabel(j.pod) }),
       el("td", { text: j.id }),
       el("td", { text: describe(j) }),
       el("td", { text: `${j.grid}×${j.grid} grid, seed ${j.seed}, ${num(j.n_mazes)} mazes, ${j.epochs} epoch${j.epochs === 1 ? "" : "s"}` }),
@@ -409,7 +502,7 @@ function renderJobs() {
 }
 
 async function sync(quiet = true) {
-  if (!$("host").value) { setPodState("", "No pod yet"); renderJobs(); renderSelect(); renderResults(); return; }
+  if (!hasPods()) { pod = null; setPodState("", "No pod yet"); renderSlots(); renderJobs(); renderSelect(); renderResults(); return; }
   try {
     pod = await api("/api/sync", {}, { quiet });
   } catch (e) {
@@ -417,28 +510,38 @@ async function sync(quiet = true) {
     $("jobs-empty").textContent = e.message;
     return;
   }
-  jobs = pod.jobs;
+  jobs = pod.jobs; datasets = pod.datasets || [];
   renderFinish(pod.finish);
+  const all = pod.pods, one = all.length === 1;
+  const up = all.filter((p) => p.reachable), ready = up.filter((p) => p.setup), busy = up.filter((p) => p.running);
+  for (const p of all) slotKind[p.pod] = !p.reachable ? "bad" : p.running ? "busy" : "ok";
+  renderSlots();
   const stopped = pod.finish.phase === "stopped" && !pod.reachable;
   if (stopped) {
-    setPodState("", "Pod stopped");
-    $("jobs-empty").textContent = "The pod is stopped. " + pod.finish.message;
+    setPodState("", one ? "Pod stopped" : "Pods stopped");
+    $("jobs-empty").textContent = (one ? "The pod is stopped. " : "The pods are stopped. ") + pod.finish.message;
   } else if (!pod.reachable) {
-    setPodState("bad", pod.error.startsWith("the status script") ? "Pod status unavailable" : "Pod unreachable");
-    $("jobs-empty").textContent = "Could not get the pod's status: " + pod.error +
-      (pod.finish.mode === "upload-terminate" ? " If its runs had finished, the pod has uploaded the results and terminated itself: check the RunPod console, then use Get results from W&B." : "");
-  } else if (!pod.setup) {
-    setPodState("ok", "Pod connected, not set up");
-    $("jobs-empty").textContent = "The pod is not set up yet. Use the Pod tab first.";
+    setPodState("bad", !one ? "Pods unreachable" : pod.error.includes("the status script") ? "Pod status unavailable" : "Pod unreachable");
+    $("jobs-empty").textContent = "Could not get the status. " + pod.error +
+      (pod.finish.mode === "upload-terminate" ? " If its runs had finished, a pod has uploaded the results and terminated itself: check the RunPod console, then use Get results from W&B." : "");
+  } else if (!ready.length) {
+    setPodState("ok", one ? "Pod connected, not set up" : `${up.length} of ${all.length} pods connected, none set up`);
+    $("jobs-empty").textContent = (one ? "The pod is not set up yet." : "No pod is set up yet.") + " Use the Pod tab first.";
   } else {
-    setPodState(pod.running ? "busy" : "ok", pod.running ? "Pod running experiments" : "Pod connected");
+    let text = one ? (busy.length ? "Pod running experiments" : "Pod connected")
+      : `${up.length} of ${all.length} pods connected` + (busy.length ? `, ${busy.length} running` : "");
+    if (!one && ready.length < up.length) text += `, ${up.length - ready.length} not set up`;
+    if (!one && up.length < all.length) text += `, ${all.length - up.length} unreachable`;
+    setPodState(busy.length ? "busy" : "ok", text);
     $("jobs-empty").textContent = "Nothing has been queued yet.";
   }
-  $("gpu").textContent = pod.gpu ? pod.gpu.split("\n")[0] : "";
+  $("gpu").textContent = one && up.length && up[0].gpu ? up[0].gpu.split("\n")[0] : "";     // several pods: in the pod logs
   $("sync-time").textContent = pod.reachable ? "Updated " + pod.time : "";
-  $("status-log").textContent = pod.status.join("\n") || "(empty)";
+  $("status-log").textContent = all.map((p) => (one ? "" : `── ${podLabel(p.pod)}${p.gpu ? " · " + p.gpu.split("\n")[0] : ""} ──\n`)
+    + (p.reachable ? (p.status.join("\n") || "(empty)") : "unreachable: " + p.error)).join("\n\n");
   $("btn-resume").hidden = !pod.stalled;
   renderJobs();
+  renderDataCheck();
   renderSelect();
   renderResults();
   clearTimeout(pollTimer);
@@ -470,7 +573,10 @@ function renderResults() {
   $("results-empty").hidden = shown.length > 0;
   document.querySelector(".filters").hidden = !shown.length;
   const cachedOnly = shown.length && shown.every((j) => !j.on_pod);
-  $("results-note").textContent = cachedOnly ? "Showing results saved on this computer" : "";
+  const mixed = datasets.some((d) => d.group === sel.value && !d.same);
+  $("results-note").textContent = mixed ? "These runs trained on DIFFERENT mazes (see the Runs tab): the curves are not comparable"
+    : cachedOnly ? "Showing results saved on this computer" : "";
+  $("results-note").className = mixed ? "msg bad" : "muted";
 }
 for (const id of ["group", "xscale", "show-table"]) $(id).addEventListener("change", renderResults);
 
@@ -622,14 +728,14 @@ function plot(series) {
 (async function init() {
   try {
     const s = await api("/api/state");
-    codes = s.codes; jobs = s.jobs;
-    $("btn-forget").hidden = !s.unlocked;
+    codes = s.codes; jobs = s.jobs; podsCfg = s.pods; datasets = s.datasets || [];
+    unlocked = new Set(s.unlocked);
     renderFinish(s.finish);
-    fillConfig(s.config);
+    showSlot(Math.max(0, podsCfg.findIndex((p) => p.host)));
     recall(); renderSelect(); renderTask(s.task);
     if (s.task.running) watchTask();
     const want = location.hash.slice(1).replace(/^experiments$/, "select");   // old bookmark
-    showTab(TABS.includes(want) ? want : (s.config.host ? "select" : "pod"));
-    if ($("panel-pod").hidden === false && s.config.host) sync();
+    showTab(TABS.includes(want) ? want : (hasPods() ? "select" : "pod"));
+    if ($("panel-pod").hidden === false && hasPods()) sync();
   } catch (e) { setPodState("bad", e.message); }
 })();

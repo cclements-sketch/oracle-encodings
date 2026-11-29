@@ -48,16 +48,24 @@ The solution path
     Origin = the first coordinate token after <ADJLIST_END> outside
     <TARGET_START> ... <TARGET_END>; target = the coordinate token inside it.
 
-Timing   `start` is IGNORED.  The graft is written on every coordinate token,
-    the adjacency list included (the other codes are silent there), and that
-    needs the origin and target, which come AFTER the adjacency list.  So:
+Timing   `start` (graft.py) is always adjlist_start: this code has that one
+    rule (`start_rules`), it is the default, so no start argument is needed, and
+    make_code rejects adjlist_end and origin_end for it.  The rule is applied
+    the way the other codes apply theirs: the graft is silent before the start
+    token, <ADJLIST_START> (position 0), and written on every coordinate token
+    from it on -- the adjacency list (the other codes are silent there), the
+    origin, the target and the path.  The solution needs the origin and target,
+    which come AFTER the adjacency list.  So:
       * features() reads the whole row; a row with no origin or no target token
         is silent everywhere;
       * init_state(prefix) fixes the solution from the prefix, and step() looks
         the new token's cell up in it.  step == features therefore holds only
         for prefixes that already contain the origin and target tokens (true
         for every decoder in the repo: prompts run through <PATH_START>).  A
-        shorter prefix gives a silent graft.
+        shorter prefix gives a silent graft.  Such a prefix also contains the
+        start token, so the `active` flag of the state can only silence what
+        the missing origin/target silences anyway; it is kept so the timing
+        reads like the other codes'.
     On the `dummy` data variant the adjacency list holds no coordinate tokens,
     so only the origin, target and path tokens are marked.
 
@@ -77,7 +85,7 @@ import math
 import torch
 
 from maze.core.codes_ego import EgoCode
-from maze.core.graft import TARGET_END, TARGET_START, register
+from maze.core.graft import START_TOKEN, TARGET_END, TARGET_START, register, start_positions
 
 
 @register
@@ -86,6 +94,8 @@ class SolPathCode(EgoCode):
 
     name = "solpath"
     dynamic = True
+    start = "adjlist_start"              # the default ...
+    start_rules = ("adjlist_start",)     # ... and the only rule this code has (module docstring, "Timing")
 
     def __init__(self, grid_n: int, id_to_coord, n_planes: int = 8, lam_min: float = 2.5,
                  lam_max: float | None = None):
@@ -192,7 +202,8 @@ class SolPathCode(EgoCode):
     # ---- vectorised features -----------------------------------------------------
     def features(self, tokens, attention_mask, conn, end_pos) -> torch.Tensor:
         """[B, P, F] float on conn.device; 0 on every non-coordinate token, on
-        padding, and on rows whose origin or target token is missing."""
+        padding, before the start token (`self.start`), and on rows whose origin
+        or target token is missing."""
         dev = conn.device
         tokens = tokens.to(dev).long()
         attention_mask = attention_mask.to(dev)
@@ -201,29 +212,37 @@ class SolPathCode(EgoCode):
         table = self._cell_table(conn, origin, target)                    # [B, N, F]
         cell = self.cell_of(tokens)                                       # [B, P]
         idx = cell.clamp(min=0)[:, :, None].expand(-1, -1, self.n_features)
-        is_coord = (cell >= 0) & attention_mask.bool()
-        return table.gather(1, idx) * is_coord[:, :, None].to(table.dtype)
+        pos = torch.arange(tokens.shape[1], device=dev)[None, :]
+        sp = start_positions(tokens, end_pos, self.start).to(dev)         # timing rule (graft.py): silent before the start token
+        write = (cell >= 0) & attention_mask.bool() & (pos >= sp[:, None])
+        return table.gather(1, idx) * write[:, :, None].to(table.dtype)
 
     # ---- KV-cache decoding ---------------------------------------------------------
     def init_state(self, tokens, attention_mask, conn, end_pos) -> dict:
         """State after the prefix `tokens`: the per-cell feature table of the
         solution fixed by the prefix's origin and target (zeros if either is
-        missing -- see "Timing" in the module docstring)."""
+        missing -- see "Timing" in the module docstring), plus whether the
+        start token (`self.start`) is already in the prefix."""
         dev = conn.device
         tokens = tokens.to(dev).long()
         attention_mask = attention_mask.to(dev)
         end_pos = end_pos.to(dev).long()
+        lens = attention_mask.long().sum(1)                               # real prefix length
+        active = start_positions(tokens, end_pos, self.start).to(dev) < lens
         origin, target = self._endpoints(tokens, attention_mask, end_pos)
-        return {"table": self._cell_table(conn, origin, target)}
+        return {"table": self._cell_table(conn, origin, target), "active": active}
 
     def step(self, state: dict, new_tokens: torch.Tensor):
-        """-> (features [B, F] for the position holding `new_tokens`, state).
-        A coordinate token gets its cell's row of the table, any other token 0."""
+        """-> (features [B, F] for the position holding `new_tokens`, new state).
+        Once the start token has been seen (it may be `new_tokens` itself), a
+        coordinate token gets its cell's row of the table; any other token 0."""
         table = state["table"]
-        cell = self.cell_of(new_tokens.to(table.device).long())           # [B]
+        tok = new_tokens.to(table.device).long()
+        cell = self.cell_of(tok)                                          # [B]
+        active = state["active"] | (tok == START_TOKEN[self.start])
         idx = cell.clamp(min=0)[:, None, None].expand(-1, 1, self.n_features)
-        feats = table.gather(1, idx).squeeze(1) * (cell >= 0)[:, None].to(table.dtype)
-        return feats, state
+        feats = table.gather(1, idx).squeeze(1) * ((cell >= 0) & active)[:, None].to(table.dtype)
+        return feats, dict(state, active=active)
 
     # ---- checkpoint metadata -------------------------------------------------------
     def meta(self) -> dict:

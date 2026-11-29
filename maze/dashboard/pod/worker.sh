@@ -2,14 +2,18 @@
 # POD-SIDE worker for the dashboard (maze/dashboard): train ONE model, then score its checkpoints.
 #   bash /workspace/maze/dashboard/pod/worker.sh <id> <grid> <seed> <code> <mode> <start> <epochs> <n_mazes> <ckpt_every>
 #     code   a graft code registered in maze/core/codes_*.py, or "base" (no graft)
-#     mode   fixed | trainable | none        start  ae (<ADJLIST_END>) | oe (<ORIGIN_END>)
+#     mode   fixed | trainable | none        start  ae (<ADJLIST_END>) | oe (<ORIGIN_END>) | as (<ADJLIST_START>)
+#     start as is the solpath code's only rule and no other code has it; the dashboard picks it for solpath by itself
 # Same trainer flags and the same wandb watchdog as maze/paper/codes/worker.sh, but only the solve-rate
 # evaluation (maze/paper/curves/eval_ckpts.py) runs afterwards -- no probes / ablations / distance sets.
 # Everything lands in /workspace/dash/runs/<id>/ ; the file `state` there is what the dashboard reads.
+# The maze dataset is built with --gen_reproducible (maze/core/mazegen.py), so every pod builds the SAME mazes
+# from the same settings; it lives in /workspace/data/reproducible, apart from datasets built the old way.
+# Its fingerprint goes to runs/<id>/dataset.sha256, which the dashboard compares across pods.
 cd /workspace; export PYTHONUNBUFFERED=1
 id=$1; g=$2; s=$3; code=$4; m=$5; st=$6; E=$7; N=$8; CK=$9
 ROOT=/workspace/dash; JOB=$ROOT/runs/$id; ST=$ROOT/STATUS
-mkdir -p "$JOB" /workspace/data /workspace/evalsets
+mkdir -p "$JOB" /workspace/data/reproducible /workspace/evalsets
 [ -f "$JOB/DONE" ] && { echo "[$(date +%H:%M:%S)] $id already done, skipped" >> $ST; exit 0; }
 say()   { echo "[$(date +%H:%M:%S)] $id: $1" >> $ST; }
 state() { echo "$1" > "$JOB/state"; }
@@ -20,9 +24,9 @@ fail()  { say "$1"; state "failed: $1"; exit 1; }
 TRAIN_ONLINE=0; [ -f $ROOT/finish.conf ] && . $ROOT/finish.conf
 { [ "$TRAIN_ONLINE" = 1 ] && [ -f ~/.netrc ] && grep -q api.wandb.ai ~/.netrc; } || export WANDB_MODE=offline
 
-START=$( [ "$st" = oe ] && echo origin_end || echo adjlist_end )
+case "$st" in oe) START=origin_end;; as) START=adjlist_start;; *) START=adjlist_end;; esac
 tcode=$code; [ "$code" = base ] && { tcode=edge; m=none; START=adjlist_end; }   # the trainer ignores the code when --inject none
-TRAIN_FLAGS="--dataset_base_path /workspace/data --wandb_project maze-codes --padding_mode right --precision bf16 --save_zanj False --zanj_final True --ckpt_every $CK --ckpt_early 0,100,200,400 --loss_csv True --n_mazes $N --grid_n $g --seed $s"
+TRAIN_FLAGS="--dataset_base_path /workspace/data/reproducible --gen_reproducible True --wandb_project maze-codes --padding_mode right --precision bf16 --save_zanj False --zanj_final True --ckpt_every $CK --ckpt_early 0,100,200,400 --loss_csv True --n_mazes $N --grid_n $g --seed $s"
 
 state "testing"; say "start (g$g s$s $code $m $st e$E n$N)"
 for t in test_graft_start test_${code%1h}; do    # this job's code test, as in paper/codes/worker.sh
@@ -32,6 +36,7 @@ done
 
 state "dataset"
 python -u maze/core/train.py --inject none --base_path $ROOT/pretok $TRAIN_FLAGS --pretok_only > "$JOB/pretok.log" 2>&1 || fail "DATASET FAILED"
+sed -n 's/^dataset sha256: \([0-9a-f]\{64\}\)$/\1/p' "$JOB/pretok.log" | tail -1 > "$JOB/dataset.sha256"
 
 state "training"; say "dataset ready; training"
 LOG=$JOB/train.log; base=$JOB/run
