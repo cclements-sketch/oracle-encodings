@@ -263,7 +263,7 @@ function recall() {
     $("baseline").checked = keep.baseline !== false;
   } catch (e) { /* ignore a damaged entry */ }
 }
-// the starts a code can be run with (server.py discover_codes: ["ae", "oe"], solpath ["as"]) and the one chosen in its row
+// the starts a code can be run with (server.py discover_codes: ["ae", "oe"], solpath / solmem ["as"]) and the one chosen in its row
 const startsFor = (code) => (codes.find((c) => c.name === code) || {}).starts || ["ae", "oe"];
 const startOf = (code) => startsFor(code).includes(starts[code]) ? starts[code] : startsFor(code)[0];
 function settings() {

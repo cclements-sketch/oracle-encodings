@@ -34,7 +34,7 @@ plan lists exactly what will be queued:
 - one grafted run per ticked code (`train.py --inject fixed|trainable --inject_code <code>`).
 
 Each row has its own "Graft starts at" dropdown: `<ADJLIST_END>` or `<ORIGIN_END>` (run ids ending in
-`-ae` / `-oe`) for every code except `solpath`, whose only choice is `<ADJLIST_START>` (`-as`). The
+`-ae` / `-oe`) for every code except `solpath` and `solmem`, whose only choice is `<ADJLIST_START>` (`-as`). The
 choices come from the code class's `start_rules` in `maze/core/codes_*.py`.
 
 **Several pods.** The runs to queue are spread over the pods that answer and are set up: each run goes to

@@ -75,7 +75,7 @@ def discover_codes() -> list[dict]:
     """One entry per @register class in maze/core/codes_*.py (read with ast: no torch needed here).
     `wired` says whether maze/core/train.py accepts the name as --inject_code.
     `starts` lists the start rules the code can be run with, as run-id suffixes, the default first:
-    ["ae", "oe"], unless the class sets `start_rules` itself (solpath: ["as"]).  They fill the code's
+    ["ae", "oe"], unless the class sets `start_rules` itself (solpath, solmem: ["as"]).  They fill the code's
     "Graft starts at" dropdown."""
     train_src = (MAZE_ROOT / "core" / "train.py").read_text(encoding="utf-8")
     m = re.search(r"^GRAFT_CODES\s*=\s*\(([^)]*)\)", train_src, re.M)

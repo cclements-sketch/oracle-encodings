@@ -2,13 +2,13 @@
 # POD-SIDE worker for the graft-code campaign (vertex / degree / ego / edge / onion-*), one job per pod.
 #   bash /workspace/maze/paper/codes/worker.sh <grid> <seed> <code>:<fixed|trainable>:<dummy 0|1>:<epochs>[:<ae|oe|as>]
 # 5th field = injection start: ae = <ADJLIST_END> (default, legacy), oe = <ORIGIN_END> (graft codes; edge -> edge-oe),
-#             as = <ADJLIST_START> (solpath's only rule, and its default: solpath needs no 5th field; no other code has it)
+#             as = <ADJLIST_START> (the only rule of solpath and solmem, and their default: they need no 5th field; no other code has it)
 # Same trainer flags as the curves campaign; checkpoints every 800 steps so the 1-epoch point (7812) is scored too.
 # After training: eval_ckpts (true + phantom world), probe_walls (wall probes per layer); with an intact prompt also
 # eval_distance (standard set) and, for static codes, eval_local (one-swap set; dynamic codes are skipped there).
 cd /workspace; export PYTHONUNBUFFERED=1
 g=$1; s=$2; job=$3
-code=${job%%:*}; rest=${job#*:}; m=${rest%%:*}; rest=${rest#*:}; dummy=${rest%%:*}; rest=${rest#*:}; E=${rest%%:*}; st=${rest#*:}; [ "$st" = "$rest" ] && st=$( [ "$code" = solpath ] && echo as || echo ae )
+code=${job%%:*}; rest=${job#*:}; m=${rest%%:*}; rest=${rest#*:}; dummy=${rest%%:*}; rest=${rest#*:}; E=${rest%%:*}; st=${rest#*:}; [ "$st" = "$rest" ] && st=$( { [ "$code" = solpath ] || [ "$code" = solmem ]; } && echo as || echo ae )
 case "$st" in oe) START=origin_end;; as) START=adjlist_start;; *) START=adjlist_end;; esac; tcode=$( [ "$code" = edge ] && [ "$st" = oe ] && echo edge-oe || echo $code )
 [ "$code" = base ] && { tcode=edge; m=none; }   # base:none:... = no graft (the trainer ignores the code when --inject none)
 name="$code-$m$( [ "$dummy" = 1 ] && echo -dummy )-e$E-$st"; base=/workspace/runs/g$g-s$s-$code$( [ "$dummy" = 1 ] && echo -dummy )-e$E-$st

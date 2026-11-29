@@ -21,16 +21,16 @@ Every code (with the exception of Manhattan, Solpath, and Compass) must satisfy,
 
 Timing (`code.start`, saved in the checkpoint as "start"):
   adjlist_start active from the <ADJLIST_START> token on (position 0), so the adjacency
-                list is active too.  The rule of the `solpath` code, and of that code only.
+                list is active too.  The rule of the `solpath` and `solmem` codes, and of those only.
   adjlist_end   (legacy) active from <ADJLIST_END> on
   origin_end    active from the <ORIGIN_END> token on (after the origin coordinate);
                 the same rule for static and dynamic codes, so they are timing-matched.
 Every generated token is active under every rule (generation is after <PATH_START>).
 A code class names the rules it implements (`start_rules`) and the one it uses when none
 is asked for (`start`).  Every code has adjlist_end (default) and origin_end, except
-`solpath` (codes_solpath.py), which has adjlist_start and nothing else: it writes on every
-coordinate token, the adjacency list included, needs no start argument, and is not
-decodable (like `manhattan`).  make_code rejects a rule the code does not implement.
+`solpath` (codes_solpath.py) and its variant `solmem` (codes_solmem.py), which have adjlist_start
+and nothing else: they write on every coordinate token, the adjacency list included, need no
+start argument, and are not decodable (like `manhattan`).  make_code rejects a rule the code does not implement.
 
 Checkpoint format (injector.final.pt / injector.iter_*.pt): {"W": [F, d], "code": name,
 "code_meta": {...}, "start", "layer", "scale", ...}. Legacy edge/onion files carry "W_inj"
@@ -171,7 +171,7 @@ def register(cls):
 
 def default_start(name: str) -> str:
     """The start rule make_code(name, ...) uses when none is given: adjlist_end, except
-    solpath -> adjlist_start."""
+    solpath / solmem -> adjlist_start."""
     if name.startswith("onion-"):
         return OnionCode.start
     _import_codes()
@@ -179,7 +179,7 @@ def default_start(name: str) -> str:
 
 
 def make_code(name: str, grid_n: int, start: str | None = None, **kw) -> GraftCode:
-    """name: edge | onion-checker | onion-full | vertex | degree | ego | manhattan | compass | solpath | axdeg
+    """name: edge | onion-checker | onion-full | vertex | degree | ego | manhattan | compass | solpath | solmem | axdeg
     | axdeg1h (see codes_*.py).  start: one of the code's `start_rules`; None = the code's default."""
     if name.startswith("onion-"):
         code = OnionCode(grid_n, layout=name.removeprefix("onion-"), **kw)
@@ -195,7 +195,7 @@ def make_code(name: str, grid_n: int, start: str | None = None, **kw) -> GraftCo
 
 def _import_codes():
     for mod in ("maze.core.codes_vertex", "maze.core.codes_ego", "maze.core.codes_axdeg", "maze.core.codes_manhattan",
-                "maze.core.codes_solpath", "maze.core.codes_compass"):
+                "maze.core.codes_solpath", "maze.core.codes_solmem", "maze.core.codes_compass"):
         try:
             __import__(mod)
         except ImportError:
@@ -269,7 +269,7 @@ def load_injector(path, device="cpu"):
             else OnionCode.from_meta(int(d["grid_n"]), d["code_meta"])
         start = str(d.get("start", "adjlist_end"))
         if len(code.start_rules) == 1:
-            # a code with a single rule (solpath) has no choice.  Files written while solpath still ignored
+            # a code with a single rule (solpath, solmem) has no choice.  Files written while solpath still ignored
             # `start` say adjlist_end or origin_end, but those grafts were written from <ADJLIST_START> on.
             start = code.start_rules[0]
         assert start in code.start_rules, f"code {d['code']!r} does not implement start={start!r}"

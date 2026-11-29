@@ -3,7 +3,7 @@
 #   bash /workspace/maze/dashboard/pod/worker.sh <id> <grid> <seed> <code> <mode> <start> <epochs> <n_mazes> <ckpt_every>
 #     code   a graft code registered in maze/core/codes_*.py, or "base" (no graft)
 #     mode   fixed | trainable | none        start  ae (<ADJLIST_END>) | oe (<ORIGIN_END>) | as (<ADJLIST_START>)
-#     start as is the solpath code's only rule and no other code has it; the dashboard picks it for solpath by itself
+#     start as is the only rule of the solpath and solmem codes and no other code has it; the dashboard picks it for them by itself
 # Same trainer flags and the same wandb watchdog as maze/paper/codes/worker.sh, but only the solve-rate
 # evaluation (maze/paper/curves/eval_ckpts.py) runs afterwards -- no probes / ablations / distance sets.
 # Everything lands in /workspace/dash/runs/<id>/ ; the file `state` there is what the dashboard reads.
