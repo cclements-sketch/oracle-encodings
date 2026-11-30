@@ -32,6 +32,10 @@ is asked for (`start`).  Every code has adjlist_end (default) and origin_end, ex
 and nothing else: they write on every coordinate token, the adjacency list included, need no
 start argument, and are not decodable (like `manhattan`).  make_code rejects a rule the code does not implement.
 
+Data variant (`code.dummy_data`): a code class may ask for the `dummy` data variant (maze/core/data.py:
+the adjacency list blanked to `;`) by setting dummy_data = True; train.py then blanks the adjacency list
+for it without --dummy_data (code_dummy_data).  Only `compassdummy` (codes_compassdummy.py) does.
+
 Checkpoint format (injector.final.pt / injector.iter_*.pt): {"W": [F, d], "code": name,
 "code_meta": {...}, "start", "layer", "scale", ...}. Legacy edge/onion files carry "W_inj"
 [2n^2, d] instead; load_injector() reads both.
@@ -80,6 +84,7 @@ class GraftCode:
     dynamic: bool = False
     start: str = "adjlist_end"   # see START_RULES; the class value is the code's default, make_code(start=...) / load_injector set it
     start_rules: tuple = ("adjlist_end", "origin_end")   # the rules this code implements (solpath: adjlist_start only)
+    dummy_data: bool = False     # True = this code is always trained on the `dummy` data variant (module docstring)
 
     # ---- static codes implement this ------------------------------------------------
     def rows(self, conn: torch.Tensor) -> torch.Tensor:
@@ -178,9 +183,18 @@ def default_start(name: str) -> str:
     return CODES.get(name, GraftCode).start
 
 
+def code_dummy_data(name: str) -> bool:
+    """Does the code `name` ask for the `dummy` data variant (adjacency list blanked to `;`)?
+    False for every code except compassdummy, and for names that are not graft codes."""
+    if name.startswith("onion-"):
+        return False
+    _import_codes()
+    return bool(CODES.get(name, GraftCode).dummy_data)
+
+
 def make_code(name: str, grid_n: int, start: str | None = None, **kw) -> GraftCode:
-    """name: edge | onion-checker | onion-full | vertex | degree | ego | manhattan | compass | solpath | solmem | axdeg
-    | axdeg1h (see codes_*.py).  start: one of the code's `start_rules`; None = the code's default."""
+    """name: edge | onion-checker | onion-full | vertex | degree | ego | manhattan | compass | compassdummy | solpath
+    | solmem | axdeg | axdeg1h (see codes_*.py).  start: one of the code's `start_rules`; None = the code's default."""
     if name.startswith("onion-"):
         code = OnionCode(grid_n, layout=name.removeprefix("onion-"), **kw)
     else:
@@ -195,7 +209,8 @@ def make_code(name: str, grid_n: int, start: str | None = None, **kw) -> GraftCo
 
 def _import_codes():
     for mod in ("maze.core.codes_vertex", "maze.core.codes_ego", "maze.core.codes_axdeg", "maze.core.codes_manhattan",
-                "maze.core.codes_solpath", "maze.core.codes_solmem", "maze.core.codes_compass"):
+                "maze.core.codes_solpath", "maze.core.codes_solmem", "maze.core.codes_compass",
+                "maze.core.codes_compassdummy"):
         try:
             __import__(mod)
         except ImportError:

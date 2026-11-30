@@ -37,6 +37,14 @@ Each row has its own "Graft starts at" dropdown: `<ADJLIST_END>` or `<ORIGIN_END
 `-ae` / `-oe`) for every code except `solpath` and `solmem`, whose only choice is `<ADJLIST_START>` (`-as`). The
 choices come from the code class's `start_rules` in `maze/core/codes_*.py`.
 
+`compassdummy` is `compass` with the adjacency list hidden: every adjacency-list token is replaced by
+`;` in training and in the evaluation prompts (the `dummy` data variant, `train.py --dummy_data`). The
+code class sets `dummy_data = True` and the trainer turns the variant on for it, so the row needs no
+extra setting. The compass graft never touches the adjacency list, so the graft is the same as in the
+`compass` run; only the prompt the model reads differs. It keeps `compass`'s two start choices, which
+give the same graft (it is silent until the target token under either). Its chart still compares
+against the ordinary baseline, which reads the full prompt.
+
 **Several pods.** The runs to queue are spread over the pods that answer and are set up: each run goes to
 the pod with the least work waiting (its queue plus the run it is on), the lowest-numbered pod first among
 equals. With idle pods that is one run per pod, the baseline included; a pod gets a second run only when

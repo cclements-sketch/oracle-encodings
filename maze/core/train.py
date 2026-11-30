@@ -35,6 +35,11 @@ Feature code (maze/core/onion.py), orthogonal to everything above:
                                             directions (N, S, E, W); adds the one
                                             for the best next move towards the
                                             goal, subtracts the other three
+  --inject-code compassdummy                maze/core/codes_compassdummy.py: the
+                                            compass graft with the adjacency list
+                                            hidden (every adjacency token -> `;`).
+                                            Implies --dummy-data; the graft itself
+                                            is the same as compass's
   --inject-code solpath                     maze/core/codes_solpath.py: marks the
                                             coordinate tokens on the solution path,
                                             rotated by their step along it (gives
@@ -90,11 +95,11 @@ from maze.core.mazegen import generate_reproducible
 from maze.core.injection import INJECT_MODES, InjectionRuntime, MazeInjector
 from maze.core.model import injection_delta
 from maze.core.onion import LAYOUTS, OnionInjector
-from maze.core.graft import GraftInjector, default_start, make_code
+from maze.core.graft import GraftInjector, code_dummy_data, default_start, make_code
 from maze.core.tl_bridge import ZanjExporter, save_torch_ckpt, tl_to_torch
 
 PRECISIONS = ("fp32-tf32", "bf16")
-GRAFT_CODES = ("vertex", "degree", "ego", "manhattan", "compass", "solpath", "solmem", "axdeg", "axdeg1h", "edge-oe")  # edge-oe = EdgeCode through GraftInjector (for origin_end timing)  # GraftInjector codes; edge / onion-* keep their legacy injectors
+GRAFT_CODES = ("vertex", "degree", "ego", "manhattan", "compass", "compassdummy", "solpath", "solmem", "axdeg", "axdeg1h", "edge-oe")  # edge-oe = EdgeCode through GraftInjector (for origin_end timing)  # GraftInjector codes; edge / onion-* keep their legacy injectors
 
 
 def _autocast(precision: str, device: torch.device):
@@ -136,7 +141,7 @@ def main(
     ckpt_early: str = "",            # extra early checkpoint steps, e.g. "0,25,50,100,200,400,800"
     zanj_final: bool = True,         # export model.final.zanj even when save_zanj is False
     loss_csv: bool = True,           # write every step's loss to <run>/train_loss.csv
-    inject_code: str = "edge",       # edge | onion-checker | onion-full | vertex | degree | ego | manhattan | compass | solpath | solmem | axdeg | axdeg1h
+    inject_code: str = "edge",       # edge | onion-checker | onion-full | vertex | degree | ego | manhattan | compass | compassdummy | solpath | solmem | axdeg | axdeg1h
     onion_base: float = 2.0,
     inject_start: str | None = None,  # adjlist_end | origin_end (graft codes only; see maze/core/graft.py). None = the code's own
                                       # default: adjlist_end, except solpath / solmem -> adjlist_start (their only rule; nothing else has it)
@@ -163,6 +168,8 @@ def main(
     assert (inject_start == "adjlist_start") == (inject_code in ("solpath", "solmem")), \
         "solpath and solmem start at <ADJLIST_START> (leave --inject_start out) and are the only codes that do"
     assert inject_code == "edge" or inject != "none", "a feature code needs a graft"
+    if inject != "none" and code_dummy_data(inject_code):
+        dummy_data = True   # the code is defined on the `dummy` data variant (compassdummy): adjacency list -> `;`
     assert inject_start == "adjlist_end" or inject_code in GRAFT_CODES or inject_code == "edge", "--inject_start needs a graft code"
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     torch.manual_seed(seed)
@@ -297,7 +304,7 @@ def main(
             id_to_coord = {i: (int(m.group(1)), int(m.group(2))) for t, i in vocab.items()
                            if (m := __import__("re").match(r"^\((\d+),(\d+)\)$", t))}
             cname = "edge" if inject_code in ("edge", "edge-oe") else inject_code
-            code = make_code(cname, grid_n, start=inject_start, **({"id_to_coord": id_to_coord} if cname in ("ego", "manhattan", "compass", "solpath", "solmem") else {}))
+            code = make_code(cname, grid_n, start=inject_start, **({"id_to_coord": id_to_coord} if cname in ("ego", "manhattan", "compass", "compassdummy", "solpath", "solmem") else {}))
             injector = GraftInjector(
                 code, d_model, layer=inject_layer, trainable=(inject == "trainable"),
                 scale=inject_scale, seed=seed, norm_match=code.expected_sq_norm(),
