@@ -501,6 +501,8 @@ def setup_pod(pod: int, wandb_key: str):
         "pip install -q --break-system-packages fire zanj 2>&1 | grep -v -i 'warning\\|notice' | tail -1; "
         # maze-transformer's dependencies leave an old wandb in place, and old clients can no longer start
         # a run against wandb.ai (wandb.init dies with CommError: 'NoneType' object has no attribute 'get').
+        # wandb >= 0.23 in turn no longer has wandb.sdk.wandb_run.Artifact, which maze-transformer imports;
+        # maze/core/wandb_compat.py (imported first by the trainers) puts it back.
         "pip install -q --break-system-packages -U 'wandb>=0.24.2' 2>&1 | grep -v -i 'warning\\|notice' | tail -1; "
         "python -c \"import wandb; print('     wandb', wandb.__version__)\"; "
         + PYARROW_FIX +

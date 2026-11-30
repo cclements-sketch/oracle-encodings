@@ -34,6 +34,7 @@ _sys.path.insert(0, str(next(
     if (p / "maze" / "core").is_dir()
 )))
 import maze._pathsetup  # noqa: E402,F401  (cross-experiment sys.path shim)
+import maze.core.wandb_compat  # noqa: E402,F401  (must precede maze_transformer: restores wandb.sdk.wandb_run.Artifact)
 
 import contextlib
 import json
