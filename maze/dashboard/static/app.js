@@ -242,7 +242,7 @@ function renderTask(t) {
 
 // ------------------------------------------------------------------------------------- select tab
 // Which experiments are ticked, and the settings, are remembered in this browser between visits.
-const SETTING_IDS = ["grid", "seed", "epochs", "n_mazes", "ckpt_every", "mode"];
+const SETTING_IDS = ["grid", "seed", "epochs", "n_mazes", "ckpt_every", "mode", "path_len"];
 let picked = new Set();
 let starts = {};       // code name -> "Graft starts at" choice made in its row (ae | oe | as)
 function remember() {
@@ -272,11 +272,13 @@ function settings() {
     grid: +$("grid").value, seed: +$("seed").value, epochs: +$("epochs").value,
     n_mazes: +$("n_mazes").value, ckpt_every: +$("ckpt_every").value,
     mode: $("mode").value, baseline: $("baseline").checked,
+    path_len: Math.max(0, Math.floor(+$("path_len").value || 0)),    // L of the length-generalisation experiment; 0 = off
     starts: Object.fromEntries(codes.map((c) => [c.name, startOf(c.name)])),
   };
 }
 // run ids, as server.py builds them
-const groupOf = (s) => `g${s.grid}-s${s.seed}-n${s.n_mazes}-e${s.epochs}`;
+const groupOf = (s) => `g${s.grid}-s${s.seed}-n${s.n_mazes}-e${s.epochs}` + (s.path_len ? `-L${s.path_len}` : "");
+const shortOnly = (L) => (L ? `, solutions shorter than ${L} cells` : "");
 const runId = (s, code) => code === "base" ? `${groupOf(s)}-base` : `${groupOf(s)}-${code}-${s.mode}-${s.starts[code]}`;
 // a run known only from this computer's saved results counts if it finished; anything else there is stale
 const kindOf = (j) => !j || (!j.on_pod && j.state !== "done") ? "none"
@@ -327,8 +329,8 @@ function renderSelect() {
   $("baseline-status").textContent = kindOf(base) === "none" ? "not trained yet"
     : willSkip(base) ? `already ${kindOf(base) === "done" ? "trained" : "under way"}, will be reused` : "will be retrained";
   const rows = [];
-  if (s.baseline) rows.push({ what: "Ungrafted baseline", j: base });
-  for (const name of s.codes) rows.push({ what: `${name}, ${s.mode}, from ${START_LABEL[s.starts[name]]}`, j: jobs[runId(s, name)] });
+  if (s.baseline) rows.push({ what: "Ungrafted baseline" + shortOnly(s.path_len), j: base });
+  for (const name of s.codes) rows.push({ what: `${name}, ${s.mode}, from ${START_LABEL[s.starts[name]]}` + shortOnly(s.path_len), j: jobs[runId(s, name)] });
   const plan = $("plan");
   plan.replaceChildren();
   let toRun = 0;
@@ -342,7 +344,9 @@ function renderSelect() {
   if (!rows.length) plan.append(el("li", { class: "skip", text: "Nothing selected. Tick one or more experiments above." }));
   const perEpoch = Math.max(0, Math.floor((s.n_mazes - 100) / 256));   // train.py: val_size 100, batch 256, drop_last
   const nReady = readyPods().length;
-  $("steps-hint").textContent = `${num(perEpoch * s.epochs)} training steps per run (batch size 256). ` + (nReady > 1
+  $("steps-hint").textContent = (s.path_len
+    ? `At most ${num(perEpoch * s.epochs)} training steps per run (batch size 256), and in fact fewer: only the mazes with a solution shorter than ${s.path_len} cells are trained on (the run's train.log says how many). Raise Training mazes or Epochs to make up for it. `
+    : `${num(perEpoch * s.epochs)} training steps per run (batch size 256). `) + (nReady > 1
     ? `The runs are spread over the ${nReady} pods that are set up: one run per pod, a second one only when there are more runs than pods. A pod trains its runs one after another.`
     : "Runs train one after another.");
   $("btn-launch").textContent = toRun ? `Run ${toRun} on pod` : "Run selected on pod";
@@ -464,7 +468,7 @@ async function watchFinish() {      // the pod may be gone, so poll the server d
 // so the fingerprints the pods report are compared here: one line per training setup.
 function renderDataCheck() {
   const box = $("data-check");
-  const where = (runs) => runs.map((r) => (r.pod === null || r.pod === undefined ? "" : podLabel(r.pod) + " ") + r.id.replace(/^g\d+-s\d+-n\d+-e\d+-/, "")).join(", ");
+  const where = (runs) => runs.map((r) => (r.pod === null || r.pod === undefined ? "" : podLabel(r.pod) + " ") + r.id.replace(/^g\d+-s\d+-n\d+-e\d+-(L\d+-)?/, "")).join(", ");
   const lines = datasets.map((d) => d.same
     ? `Same mazes: the ${d.sets[0].runs.length} run${d.sets[0].runs.length === 1 ? "" : "s"} of ${groupLabel(d.group)} report dataset ${d.sets[0].sha.slice(0, 12)}.`
     : `DIFFERENT MAZES in ${groupLabel(d.group)}: ` + d.sets.map((s) => `dataset ${s.sha.slice(0, 12)} (${where(s.runs)})`).join(" vs ") + ". These runs are not comparable.");
@@ -493,7 +497,7 @@ function renderJobs() {
       el("td", { text: j.pod === undefined ? "" : podLabel(j.pod) }),
       el("td", { text: j.id }),
       el("td", { text: describe(j) }),
-      el("td", { text: `${j.grid}×${j.grid} grid, seed ${j.seed}, ${num(j.n_mazes)} mazes, ${j.epochs} epoch${j.epochs === 1 ? "" : "s"}` }),
+      el("td", { text: `${j.grid}×${j.grid} grid, seed ${j.seed}, ${num(j.n_mazes)} mazes, ${j.epochs} epoch${j.epochs === 1 ? "" : "s"}` + shortOnly(j.path_len) }),
       el("td", {}, el("span", { class: "state " + k, text: label })),
       el("td", { text: progress })));
   }
@@ -551,8 +555,9 @@ async function sync(quiet = true) {
 
 // ------------------------------------------------------------------------------------- results tab
 function groupLabel(g) {
-  const m = g.match(/^g(\d+)-s(\d+)-n(\d+)-e(\d+)$/);
-  return `${m[1]}×${m[1]} grid · seed ${m[2]} · ${num(m[3])} mazes · ${m[4]} epoch${m[4] === "1" ? "" : "s"}`;
+  const m = g.match(/^g(\d+)-s(\d+)-n(\d+)-e(\d+)(?:-L(\d+))?$/);
+  return `${m[1]}×${m[1]} grid · seed ${m[2]} · ${num(m[3])} mazes · ${m[4]} epoch${m[4] === "1" ? "" : "s"}`
+    + (m[5] ? ` · trained on solutions shorter than ${m[5]} cells` : "");
 }
 function renderResults() {
   const grafted = Object.values(jobs).filter((j) => j.code !== "base");
@@ -589,6 +594,7 @@ function pendingText(who, j) {
 }
 
 function chartCard(job, base) {
+  if (job.path_len) return lengthCard(job, base);
   const card = el("figure", { class: "card chart" });
   const head = el("header", {}, el("h3", { text: job.code }),
     el("span", { class: "variant", text: `${job.mode} directions · graft from ${START_LABEL[job.start]}` }));
@@ -608,13 +614,94 @@ function chartCard(job, base) {
     if (t) card.append(el("div", { class: "pending", text: t }));
   }
   if ($("show-table").checked && series.some((s) => s.pts.length)) card.append(dataTable(series));
+  card.append(...shiftPanel(job));
   return card;
 }
 
-function dataTable(series) {
+// Rotation offset test (solpath; server.py shift_profile): the final checkpoint scored with every rotated vector
+// of the graft turned s extra steps, on the held-out mazes whose turned steps were all seen in training, next to
+// the same mazes without the turn.  -> the nodes to add to the run's card ([] when the run has no such scores).
+function shiftPanel(job) {
+  const rows = (job.shift || []).filter((r) => r.n_seen >= MIN_MAZES_PER_STEP && r.solved_seen !== null && r.solved_ref !== null);
+  if (!rows.length) return [];
+  const series = [
+    { key: "grafted", label: "Vectors turned s steps", pts: rows.map((r) => [r.offset, r.solved_seen]) },
+    { key: "ref", label: "Same mazes, not turned", pts: rows.map((r) => [r.offset, r.solved_ref]) }];
+  const n = new Map(rows.map((r) => [r.offset, r.n_seen]));
+  const legend = el("div", { class: "legend" });
+  for (const s of series) legend.append(el("span", {}, el("i", { class: "key " + s.key }), s.label));
+  const out = [
+    el("p", { class: "panel", text: "Rotation offset test (final checkpoint)" }),
+    el("p", { class: "sub", text: `Every rotated vector of the graft is turned s extra steps, so step k carries the vector of step k+s; ` +
+      `mazes, prompts and token positions are the ordinary ones. Solve rate over the held-out mazes whose turned steps were all seen in training ` +
+      `(steps 0 to ${rows[0].max_seen_step}), next to the same mazes without the turn. Level with the dashed line: the model reads the rotation. ` +
+      `Far below it: it tied each vector to a step number or a position.` }),
+    legend,
+    plot(series, { log: false, xLabel: "extra turns of every rotated vector (s)", column: "Offset s",
+      head: (s) => `Offset ${s}` + (n.has(s) ? ` · ${num(n.get(s))} mazes` : ""),
+      aria: "Line chart: solve rate against the rotation offset, with and without the offset on the same mazes. Use the left and right arrow keys to read values." })];
+  if ($("show-table").checked) out.push(dataTable(series, "Offset s"));
+  return out;
+}
+
+// Length generalisation: a run trained only on mazes whose solution has fewer than L cells (job.path_len).
+// Three panels, grafted vs ungrafted in each: the solve rate on held-out mazes with LONGER solutions (the
+// test), on shorter ones (the lengths trained on), and the accuracy along the longer solutions step by step
+// at the last scored checkpoint (server.py step_profile).
+const MIN_MAZES_PER_STEP = 20;      // a step fewer held-out mazes reach is too noisy to draw
+function lengthCard(job, base) {
+  const L = job.path_len;
+  const card = el("figure", { class: "card chart" });
+  card.append(el("header", {}, el("h3", { text: job.code }), el("span", { class: "variant",
+    text: `${job.mode} directions · graft from ${START_LABEL[job.start]} · trained on solutions shorter than ${L} cells` })));
+  const both = (grafted, ungrafted) => [
+    { key: "grafted", label: "Grafted", pts: grafted }, { key: "ungrafted", label: "Ungrafted", pts: ungrafted }];
+  const legend = el("div", { class: "legend" });
+  for (const s of both([], [])) legend.append(el("span", {}, el("i", { class: "key " + s.key }), s.label));
+  card.append(legend);
+  const panel = (title, sub, series, opts) => {
+    card.append(el("p", { class: "panel", text: title }), el("p", { class: "sub", text: sub }));
+    if (!series.some((s) => s.pts.length)) { card.append(el("div", { class: "pending", text: "Not scored yet." })); return; }
+    card.append(plot(series, opts));
+    if ($("show-table").checked) card.append(dataTable(series, opts && opts.column));
+  };
+
+  const part = (j, w) => (j && j.split && j.split[w]) || { series: [], n_mazes: null };
+  for (const [w, title] of [["long", `Solutions longer than ${L} cells: never trained on`],
+                            ["short", `Solutions shorter than ${L} cells: the lengths trained on`]]) {
+    const n = part(job, w).n_mazes || part(base, w).n_mazes;
+    panel(title, `Solve rate during training${n ? ` · share of ${num(n)} held-out mazes solved by greedy rollout` : ""}`,
+      both(part(job, w).series, part(base, w).series));
+  }
+
+  const prof = (j) => (j && j.steps) || null;
+  const pts = (j) => (prof(j) ? prof(j).p.map((v, k) => [k, v]).filter(([k, v]) => v !== null && (prof(j).n[k] || 0) >= MIN_MAZES_PER_STEP) : []);
+  const counts = (prof(job) || prof(base) || { n: [] }).n;
+  const final = [job, base].every((j) => !prof(j) || prof(j).iteration === -1);
+  panel(`Along the longer solutions, step by step (${final ? "final checkpoint" : "last scored checkpoint"})`,
+    `Chance that the model names a correct next step when it is given the correct path up to step k (step 0 is the origin). ` +
+    `Training solutions ended by step ${L - 2}, so right of the dotted line the model has to go on where training always stopped` +
+    (job.code === "solpath" ? `, towards rotated vectors it never saw (steps ${L - 1} and up)` : "") +
+    `. Steps that fewer than ${MIN_MAZES_PER_STEP} held-out mazes reach are left out.`,
+    both(pts(job), pts(base)), {
+      log: false, xLabel: "step of the solution (k)", column: "Step k",
+      head: (k) => `Step ${k} of the solution` + (counts[k] ? ` · ${num(counts[k])} mazes` : ""),
+      marker: { x: L - 2.5, label: "beyond training", labelLeft: "as in training" },
+      aria: "Line chart: chance of a correct next step against the step of the solution, grafted and ungrafted, on held-out mazes with solutions longer than trained on. Use the left and right arrow keys to read values.",
+    });
+
+  card.append(...shiftPanel(job));
+  for (const [who, j] of [["Grafted model", job], ["Ungrafted baseline", base]]) {
+    const t = pendingText(who, j);
+    if (t) card.append(el("div", { class: "pending", text: t }));
+  }
+  return card;
+}
+
+function dataTable(series, column = "Step") {
   const steps = [...new Set(series.flatMap((s) => s.pts.map((p) => p[0])))].sort((a, b) => a - b);
   const maps = series.map((s) => new Map(s.pts));
-  const table = el("table", {}, el("thead", {}, el("tr", {}, el("th", { class: "num", text: "Step" }),
+  const table = el("table", {}, el("thead", {}, el("tr", {}, el("th", { class: "num", text: column }),
     ...series.map((s) => el("th", { class: "num", text: s.label })))));
   const body = el("tbody");
   for (const st of steps) {
@@ -633,17 +720,20 @@ function niceTicks(max, n = 5) {
   return out;
 }
 
-function plot(series) {
-  const W = 560, H = 296, m = { l: 44, r: 62, t: 12, b: 40 };
+// series: [{key, label, pts: [[x, y in 0..1]]}].  opts (all optional): log (default: the Step axis select),
+// xLabel, head(x) -> tooltip heading, aria, marker {x, label, labelLeft}: a dotted vertical line, labelled on the side with room.
+function plot(series, opts = {}) {
+  const W = 560, H = 296, m = { l: 44, r: 62, t: opts.marker ? 26 : 12, b: 40 };     // a marker's label sits above the plot
   const iw = W - m.l - m.r, ih = H - m.t - m.b;
   const steps = [...new Set(series.flatMap((s) => s.pts.map((p) => p[0])))].sort((a, b) => a - b);
   const xmax = Math.max(1, steps[steps.length - 1]);
-  const log = $("xscale").value === "log";
+  const log = opts.log === undefined ? $("xscale").value === "log" : opts.log;
+  const head = opts.head || ((st) => "Step " + num(st));
   const f = log ? (v) => Math.log(1 + v / 50) : (v) => v;       // symmetric log: step 0 stays on the axis
   const x = (v) => m.l + (f(v) / f(xmax)) * iw;
   const y = (v) => m.t + (1 - v) * ih;
   const root = svg("svg", { viewBox: `0 0 ${W} ${H}`, role: "img", tabindex: "0",
-    "aria-label": "Line chart: solve rate against training step, grafted and ungrafted. Use the left and right arrow keys to read values." });
+    "aria-label": opts.aria || "Line chart: solve rate against training step, grafted and ungrafted. Use the left and right arrow keys to read values." });
 
   for (const v of [0, 0.25, 0.5, 0.75, 1]) {
     root.append(svg("line", { class: v === 0 ? "axis" : "gridline", x1: m.l, x2: m.l + iw, y1: y(v), y2: y(v) }));
@@ -658,7 +748,13 @@ function plot(series) {
     root.append(svg("line", { class: "axis", x1: x(t), x2: x(t), y1: m.t + ih, y2: m.t + ih + 4 }));
     root.append(svg("text", { x: x(t), y: m.t + ih + 17, "text-anchor": "middle" }, num(t)));
   }
-  root.append(svg("text", { x: m.l + iw / 2, y: H - 2, "text-anchor": "middle" }, "training step"));
+  root.append(svg("text", { x: m.l + iw / 2, y: H - 2, "text-anchor": "middle" }, opts.xLabel || "training step"));
+  if (opts.marker && opts.marker.x > 0 && opts.marker.x < xmax) {
+    const mx = x(opts.marker.x), right = mx < m.l + iw * 0.6;      // label on the side with more room
+    root.append(svg("line", { class: "marker", x1: mx, x2: mx, y1: m.t - 18, y2: m.t + ih }));
+    root.append(svg("text", { x: mx + (right ? 5 : -5), y: m.t - 9, "text-anchor": right ? "start" : "end" },
+      right ? opts.marker.label + " →" : "← " + (opts.marker.labelLeft || "")));
+  }
 
   const ends = [];
   for (const s of series) {
@@ -686,7 +782,7 @@ function plot(series) {
     idx = i;
     const st = steps[i];
     cross.setAttribute("x1", x(st)); cross.setAttribute("x2", x(st)); cross.setAttribute("visibility", "visible");
-    tip.replaceChildren(el("div", { class: "tt-head", text: "Step " + num(st) }));
+    tip.replaceChildren(el("div", { class: "tt-head", text: head(st) }));
     series.forEach((s, k) => {
       const has = maps[k].has(st);
       dots[k].setAttribute("visibility", has ? "visible" : "hidden");

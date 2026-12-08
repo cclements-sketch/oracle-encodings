@@ -15,6 +15,9 @@ Batch-time feature construction is fully vectorized (see make_features).
 Also hosts the `dummy` data variant: dummy_adjacency / dummify_pretok blank the
 adjacency list (positions 1..end_pos-1 -> `;`) so the injected channel is the
 only source of connectivity (see VARIANTS_SPEC.md C).
+
+path_lengths gives each maze's solution length (cells), read off the stored
+tokens; train.py --path_len_lt uses it to train on short solutions only.
 """
 
 import hashlib
@@ -122,6 +125,24 @@ def pretok_fingerprint(path: Path | str) -> str:
     return h.hexdigest()
 
 
+def path_lengths(tokens: torch.Tensor, offsets: torch.Tensor, path_start_id: int,
+                 path_end_id: int | None = None) -> torch.Tensor:
+    """[N] long: the number of cells on each maze's solution path, origin and target included
+    (so a path of length k makes k - 1 moves, and its cells are solpath steps 0 .. k - 1).
+
+    Read off the flat token buffer of a pretok file: maze i is tokens[offsets[i]: offsets[i + 1]]
+    and ends `<PATH_START> c_0 ... c_{k-1} <PATH_END>`, so k = (its length) - (position of
+    <PATH_START>) - 2.  Works on the `dummy` variant too (only the adjacency list is blanked).
+    path_end_id, if given, is checked to be every maze's last token."""
+    offsets = offsets.long()
+    ps = torch.nonzero(tokens == int(path_start_id)).squeeze(1).long()      # one <PATH_START> per maze, in order
+    assert len(ps) == len(offsets) - 1, (len(ps), len(offsets) - 1)
+    assert bool(((ps >= offsets[:-1]) & (ps < offsets[1:])).all()), "a maze without exactly one <PATH_START>"
+    if path_end_id is not None:
+        assert bool((tokens[offsets[1:] - 1] == int(path_end_id)).all()), "a maze that does not end in <PATH_END>"
+    return offsets[1:] - ps - 2
+
+
 def find_pretok(base_path: Path | str, dummy: bool = False) -> Path:
     """The run's pretok file under base_path; dummied copies (pretok-dummy-*)
     are only returned when asked for."""
@@ -144,6 +165,10 @@ class PretokDataset(torch.utils.data.Dataset):
         dummied ProbeSet / counterfactual set needs no separate file)."""
         _dummify_flat(self.tokens, self.offsets, self.end_pos, semicolon_id)
         return self
+
+    def path_lengths(self, path_start_id: int, path_end_id: int | None = None) -> torch.Tensor:
+        """[N] long: cells on each maze's solution path (see path_lengths above)."""
+        return path_lengths(self.tokens, self.offsets, path_start_id, path_end_id)
 
     def __len__(self):
         return len(self.end_pos)

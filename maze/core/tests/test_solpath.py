@@ -271,4 +271,21 @@ assert torch.equal(again.features(tokens, mask, conn, end_pos), feats)
 odd = make_code("solpath", N, id_to_coord=id_to_coord, n_planes=4, lam_min=3.0, lam_max=40.0)
 odd2 = make_code("solpath", N, **odd.meta())
 assert odd.n_features == 9 and torch.equal(odd2.features(tokens, mask, conn, end_pos), odd.features(tokens, mask, conn, end_pos))
-print("meta round trip OK\nALL SOLPATH TESTS PASSED")
+print("meta round trip OK")
+
+# 6: step offset (evaluation only): every rotated vector turned 3 extra steps, nothing else changed
+shifted = make_code("solpath", N, **code.meta())
+assert shifted.step_offset == 0 and shifted.supports_step_offset
+shifted.step_offset = 3
+fs = shifted.features(tokens, mask, conn, end_pos)
+assert fs.shape == feats.shape and torch.equal(fs[..., -1], feats[..., -1]), "the offset changed the membership feature"
+on_path = feats[..., -1] > 0
+assert float(fs[..., :2 * M][~on_path].abs().sum()) == 0, "the offset wrote a step vector off the path"
+v0, v3 = feats[..., :2 * M][on_path] @ W[:2 * M], fs[..., :2 * M][on_path] @ W[:2 * M]
+assert not torch.allclose(v0, v3, atol=1e-2)
+assert torch.allclose(v0 @ R @ R @ R, v3, atol=1e-3), "offset 3 is not three turns of R"
+assert "step_offset" not in shifted.meta(), "the offset must not reach a checkpoint"
+shifted.step_offset = 0
+assert torch.equal(shifted.features(tokens, mask, conn, end_pos), feats), "offset 0 is not the plain code"
+assert not make_code("solmem", N, id_to_coord=id_to_coord).supports_step_offset
+print("step offset OK\nALL SOLPATH TESTS PASSED")

@@ -75,6 +75,14 @@ Norm   an on-path token has squared feature norm 2 (rotation 1 + membership 1),
     (sqrt(2 n^2), 8.49 at n = 6): the rotated vector and u each get norm
     sqrt(n^2) = 6.
 
+Step offset (evaluation only)   `code.step_offset = s` (default 0; never saved in a checkpoint)
+    turns every rotated vector s extra steps: step k of the solution gets R^(k+s) v instead of
+    R^k v.  Membership (u), the tokens, their positions and the maze are untouched, and the vector
+    of the next step is still the current one turned once.  So a model that reads the rotation
+    (next cell = the one whose vector is one turn further) solves the maze as before, and a model
+    that has tied each vector to a step number or a token position does not.
+    maze/paper/curves/eval_ckpts.py --shift_offsets runs this test.
+
 NOT decodable: the maze cannot be recovered from this code (like `manhattan`).
 """
 
@@ -96,6 +104,8 @@ class SolPathCode(EgoCode):
     dynamic = True
     start = "adjlist_start"              # the default ...
     start_rules = ("adjlist_start",)     # ... and the only rule this code has (module docstring, "Timing")
+    step_offset = 0                      # evaluation only: extra turns of every rotated vector (module docstring, "Step offset")
+    supports_step_offset = True          # this code has a rotation to offset (solmem, a subclass, has none)
 
     def __init__(self, grid_n: int, id_to_coord, n_planes: int = 8, lam_min: float = 2.5,
                  lam_max: float | None = None):
@@ -114,9 +124,24 @@ class SolPathCode(EgoCode):
         # angle per step of each plane, fastest first
         self.theta = [2 * math.pi / self.lam_min * ratio ** (-(j / (m - 1) if m > 1 else 0.0)) for j in range(m)]
         # _rot[k] = the 2m rotation features of step k, k = 0 .. n^2 - 1 (float64 trig, stored float32)
-        ang = torch.arange(n * n, dtype=torch.float64)[:, None] * torch.tensor(self.theta, dtype=torch.float64)[None, :]
-        self._rot = (torch.cat([torch.cos(ang), torch.sin(ang)], dim=1) / math.sqrt(m)).float()   # [n^2, 2m]
-        self._rot_cache: dict[torch.device, torch.Tensor] = {}
+        self._rot = self._rot_rows(0)                                                             # [n^2, 2m]
+        self._rot_cache: dict = {}       # device (offset 0) or (device, offset) -> the table on that device
+
+    def _rot_rows(self, first: int) -> torch.Tensor:
+        """[n^2, 2m] float32: the rotation features of steps first .. first + n^2 - 1."""
+        n, m = self.grid_n, self.n_planes
+        steps = torch.arange(n * n, dtype=torch.float64) + float(first)
+        ang = steps[:, None] * torch.tensor(self.theta, dtype=torch.float64)[None, :]
+        return (torch.cat([torch.cos(ang), torch.sin(ang)], dim=1) / math.sqrt(m)).float()
+
+    def _rot_table(self, dev) -> torch.Tensor:
+        """The table _cell_table looks steps up in, on `dev`: row k = the features of step
+        k + step_offset (self._rot itself when the offset is 0)."""
+        off = int(self.step_offset)
+        key = dev if off == 0 else (dev, off)
+        if key not in self._rot_cache:
+            self._rot_cache[key] = (self._rot if off == 0 else self._rot_rows(off)).to(dev)
+        return self._rot_cache[key]
 
     def expected_sq_norm(self) -> float:
         """Squared feature norm of an on-path token: rotation part 1 + membership 1."""
@@ -186,15 +211,13 @@ class SolPathCode(EgoCode):
         whose origin or target is unknown (-1)."""
         dev = conn.device
         nn_ = self.grid_n ** 2
-        if dev not in self._rot_cache:
-            self._rot_cache[dev] = self._rot.to(dev)
         known = (origin >= 0) & (target >= 0)
         o, t = origin.clamp(min=0), target.clamp(min=0)
         adj = self._adjacency(conn)
         d_o, d_t = self._distances(adj, o), self._distances(adj, t)       # [B, N]
         total = d_o.gather(1, t[:, None])                                 # [B, 1] solution length - 1
         on = (d_o + d_t == total) & (total < nn_)                         # [B, N] on a shortest path
-        rot = self._rot_cache[dev][d_o.clamp(max=nn_ - 1)]                # [B, N, 2m]
+        rot = self._rot_table(dev)[d_o.clamp(max=nn_ - 1)]                # [B, N, 2m]; step d_o (+ step_offset)
         rot = rot * on.unsqueeze(-1).to(rot.dtype)
         member = (on.to(rot.dtype) * 2.0 - 1.0).unsqueeze(-1)             # [B, N, 1]
         return torch.cat([rot, member], dim=-1) * known[:, None, None].to(rot.dtype)

@@ -49,6 +49,7 @@ class SolMemCode(SolPathCode):
     dynamic = True
     start = "adjlist_start"              # the default ...
     start_rules = ("adjlist_start",)     # ... and the only rule this code has (as solpath)
+    supports_step_offset = False         # no rotated vector here, so nothing to offset
 
     def __init__(self, grid_n: int, id_to_coord):
         """id_to_coord: {token id: (r, c)} for the tokenizer's coordinate tokens, or

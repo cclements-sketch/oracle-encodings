@@ -20,6 +20,16 @@ What it does
   Results tab      solve rate (eval_ckpts "solved", true world) against training step, grafted vs ungrafted.
                    Results are cached under local/results/ so the tab still works once the pod is gone.
 
+Length generalisation (the "Train only on solutions shorter than" setting, L).  Run ids of such runs carry
+  -L<L> after the epochs (g6-s0-n2000000-e1-L12-solpath-fixed-as); the baseline with the same L is their
+  baseline.  The pod trains on mazes whose solution has fewer than L cells (train.py --path_len_lt) and
+  scores held-out mazes with shorter / longer solutions apart (eval_ckpts.py --split_len: worlds "short"
+  and "long").  The Results tab then shows both solve rates, and the accuracy along long solutions step by step.
+
+Rotation offset test (solpath runs; eval_ckpts.py --shift_offsets, always asked for by pod/worker.sh): the final
+  checkpoint scored again with every rotated vector turned s extra steps.  The Results tab shows the solve rate
+  against s next to the same mazes without the turn (shift_profile()).
+
 Pod layout: code in /workspace/maze, everything this dashboard writes in /workspace/dash (see pod/worker.sh).
 """
 
@@ -63,7 +73,7 @@ REMOTE_DASH = "/workspace/dash"
 SETUP_MARK = "/root/.maze-dashboard-setup-ok"
 REMOTE_POD = "/workspace/maze/dashboard/pod"
 ACTIVE = ("testing", "dataset", "training", "evaluating")
-JOB_RE = re.compile(r"^g(\d+)-s(\d+)-n(\d+)-e(\d+)-(?:base|([a-z0-9]+)-(fixed|trainable)-(ae|oe|as))$")
+JOB_RE = re.compile(r"^g(\d+)-s(\d+)-n(\d+)-e(\d+)(?:-L(\d+))?-(?:base|([a-z0-9]+)-(fixed|trainable)-(ae|oe|as))$")
 START_SHORT = {"adjlist_start": "as", "adjlist_end": "ae", "origin_end": "oe"}     # graft.py START_RULES -> run-id suffix
 TEXT_SUFFIXES = {".py", ".sh", ".md", ".txt", ".json", ".toml", ".cfg", ".yaml", ".yml", ".lock", ".ini"}
 
@@ -543,18 +553,20 @@ def parse_job(job_id: str) -> dict | None:
     m = JOB_RE.match(job_id)
     if not m:
         return None
-    g, s, n, e, code, mode, start = m.groups()
+    g, s, n, e, plen, code, mode, start = m.groups()
     return {"id": job_id, "grid": int(g), "seed": int(s), "n_mazes": int(n), "epochs": int(e),
+            "path_len": int(plen or 0),     # L of the length-generalisation experiment; 0 = trained on every maze
             "code": code or "base", "mode": mode or "none", "start": start or "ae",
-            "group": f"g{g}-s{s}-n{n}-e{e}"}
+            "group": f"g{g}-s{s}-n{n}-e{e}" + (f"-L{plen}" if plen else "")}
 
 
-def series(rows: list[dict], n_steps: int | None) -> list[list[float]]:
-    """eval_ckpts rows -> [[training step, solve rate]] for the true world.  The final checkpoint is
+def series(rows: list[dict], n_steps: int | None, world: str = "true") -> list[list[float]]:
+    """eval_ckpts rows -> [[training step, solve rate]] for one world ("true": every held-out maze; "short" /
+    "long": those with a solution shorter / longer than the run's L).  The final checkpoint is
     stored as iteration -1; it sits at the number of steps taken."""
     pts = {}
     for r in rows:
-        if r.get("world") != "true" or r.get("solved") is None:
+        if r.get("world") != world or r.get("solved") is None:
             continue
         it = int(r["iteration"])
         if it == -1:
@@ -575,15 +587,51 @@ def cached_results() -> dict:
     return out
 
 
+def step_profile(rows: list[dict], world: str = "long") -> dict | None:
+    """Accuracy along the solution at the last scored checkpoint (the final one once it is scored):
+    {"iteration", "p": [mean p_sp at path step k, or None], "n": [mazes with a step k]} from that
+    checkpoint's `world` row (eval_ckpts.py --split_len), or None if there is none."""
+    have = [r for r in rows if r.get("world") == world and isinstance(r.get("p_sp_by_step"), list)]
+    if not have:
+        return None
+    r = next((r for r in have if r.get("iteration") == -1), None) or max(have, key=lambda r: int(r["iteration"]))
+    p = [float(v) if isinstance(v, (int, float)) and v == v else None for v in r["p_sp_by_step"]]
+    n = r.get("n_by_step") if isinstance(r.get("n_by_step"), list) else []
+    return {"iteration": int(r["iteration"]), "p": p, "n": [int(v) for v in n][:len(p)]}
+
+
+def shift_profile(rows: list[dict]) -> list[dict]:
+    """The rotation offset test of the final checkpoint: one entry per offset s, in order,
+    {"offset", "n_seen", "solved_seen", "solved_ref", "p_sp_seen", "p_sp_ref", "max_seen_step"} from the
+    "shift<s>" rows of eval_ckpts.py (the *_ref values are its *_seen_unshifted: the same mazes, no offset).
+    Empty when the run has no such rows (not a solpath run, or scored before the test existed)."""
+    num = lambda v: float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and v == v else None
+    out = {}
+    for r in rows:
+        s = r.get("step_offset")
+        if r.get("iteration") != -1 or isinstance(s, bool) or not isinstance(s, int) or not str(r.get("world", "")).startswith("shift"):
+            continue
+        out[s] = {"offset": s, "n_seen": int(r.get("n_seen") or 0), "solved_seen": num(r.get("solved_seen")),
+                  "solved_ref": num(r.get("solved_seen_unshifted")), "p_sp_seen": num(r.get("p_sp_seen")),
+                  "p_sp_ref": num(r.get("p_sp_seen_unshifted")), "max_seen_step": r.get("max_seen_step")}
+    return [out[s] for s in sorted(out)]
+
+
 def view(job_id: str, j: dict, on_pod: bool) -> dict | None:
     meta = parse_job(job_id)
     if meta is None:
         return None
     rows = j.get("rows", [])
-    return {**meta, "state": j.get("state", "queued"), "progress": j.get("progress", ""),
-            "n_steps": j.get("n_steps"), "on_pod": on_pod, "series": series(rows, j.get("n_steps")),
-            "dataset": str(j.get("dataset") or ""),
-            "n_eval_mazes": next((r.get("n_mazes") for r in rows if r.get("world") == "true"), None)}
+    n_in = lambda world: next((r.get("n_mazes") for r in rows if r.get("world") == world), None)
+    out = {**meta, "state": j.get("state", "queued"), "progress": j.get("progress", ""),
+           "n_steps": j.get("n_steps"), "on_pod": on_pod, "series": series(rows, j.get("n_steps")),
+           "dataset": str(j.get("dataset") or ""), "n_eval_mazes": n_in("true")}
+    if meta["path_len"]:    # length generalisation: held-out mazes with shorter / longer solutions than L, apart
+        out["split"] = {w: {"series": series(rows, j.get("n_steps"), w), "n_mazes": n_in(w)} for w in ("short", "long")}
+        out["steps"] = step_profile(rows)
+    if shift := shift_profile(rows):
+        out["shift"] = shift
+    return out
 
 
 def pod_report(pod: int) -> dict:
@@ -699,12 +747,19 @@ def launch(body: dict) -> dict:
     mode = body.get("mode")
     if mode not in ("fixed", "trainable"):
         raise ValueError("Pick a graft mode.")
+    try:    # length generalisation: train only on mazes whose solution has fewer than L cells.  0 / missing = off
+        plen = int(body.get("path_len") or 0)
+    except (TypeError, ValueError):
+        raise ValueError("path_len must be a whole number.")
+    if plen and not 3 <= plen <= g * g:
+        raise ValueError(f"'Train only on solutions shorter than' must be 0 (off) or between 3 and {g * g} "
+                         f"(a {g}x{g} solution has at most {g * g} cells).")
     starts = body.get("starts")             # {code: "ae" | "oe" | "as"}, one "Graft starts at" choice per code
     starts = starts if isinstance(starts, dict) else {}
     if not codes and not body.get("baseline"):
         raise ValueError("Tick at least one experiment.")
 
-    group = f"g{g}-s{s}-n{n}-e{e}"
+    group = f"g{g}-s{s}-n{n}-e{e}" + (f"-L{plen}" if plen else "")
     wanted = []
     if body.get("baseline", True):
         wanted.append((f"{group}-base", "base", "none", "ae"))
@@ -743,7 +798,7 @@ def launch(body: dict) -> dict:
         i = min(ready, key=lambda k: (load[k], k))
         load[i] += 1
         assigned[job_id] = i
-        lines[i].append(f"{job_id} {g} {s} {code} {m} {st} {e} {n} {ck}")
+        lines[i].append(f"{job_id} {g} {s} {code} {m} {st} {e} {n} {ck} {plen}")
 
     def queue_on(i):
         FINISHER.push(i)    # a fresh pod has not been told what to do when the runs finish

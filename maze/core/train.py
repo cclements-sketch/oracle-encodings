@@ -51,6 +51,15 @@ Feature code (maze/core/onion.py), orthogonal to everything above:
                                             added at the solution's cells, subtracted
                                             at the others (same tokens, same timing)
 
+Training-set filter (orthogonal to everything above; baseline runs take it too):
+  --path_len_lt L                           train only on mazes whose solution path has fewer
+                                            than L cells (origin and target included).  For
+                                            the length-generalisation experiment: with solpath
+                                            the model then never sees the rotated vectors of
+                                            steps L - 1 and up.  The run tag gets "-plt<L>".
+                                            Score with eval_ckpts.py --split_len L, which reports
+                                            mazes with solutions shorter / longer than L apart.
+
 New flags (no effect on the maths):
   --compile / --no-compile      torch.compile the model (default on, falls back
                                 loudly to eager if compilation fails)
@@ -152,6 +161,8 @@ def main(
     gen_reproducible: bool = False,  # build a missing dataset with maze/core/mazegen.py: the same mazes on every machine
                                      # (the default, maze-dataset's parallel generator, gives other mazes on every run).
                                      # Use a dataset_base_path of its own: an existing pretok file is reused as it is.
+    path_len_lt: int | None = None,  # train only on mazes whose solution path has fewer than this many cells (origin and
+                                     # target included); None / 0 = every maze.  Same dataset file, fewer steps per epoch.
 ):
     assert inject in ("none", "fixed", "trainable")
     assert feature_mode == "complete", "fast pipeline implements complete mode"
@@ -172,6 +183,8 @@ def main(
     if inject != "none" and code_dummy_data(inject_code):
         dummy_data = True   # the code is defined on the `dummy` data variant (compassdummy): adjacency list -> `;`
     assert inject_start == "adjlist_end" or inject_code in GRAFT_CODES or inject_code == "edge", "--inject_start needs a graft code"
+    path_len_lt = int(path_len_lt) if path_len_lt else None
+    assert path_len_lt is None or 2 <= path_len_lt <= grid_n * grid_n + 1, f"--path_len_lt {path_len_lt}: no {grid_n}x{grid_n} solution is that short / long"
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     torch.manual_seed(seed)
     torch.set_float32_matmul_precision("high")  # TF32: ~1.7x step throughput
@@ -191,7 +204,8 @@ def main(
         ("fast-baseline" + ("-dummy" if dummy_data else ""))
         if inject == "none"
         else f"fast-inj-{inject}-{variant}-L{inject_layer}-s{inject_scale}"
-    ) + (str(tag_suffix) if tag_suffix not in (None, True, False) else "")  # fire: pass as --tag_suffix=-cont1
+    ) + (f"-plt{path_len_lt}" if path_len_lt else "") \
+      + (str(tag_suffix) if tag_suffix not in (None, True, False) else "")  # fire: pass as --tag_suffix=-cont1
 
     dataset_cfg = MazeDatasetConfig(
         name=f"dfs-g{grid_n}", grid_n=grid_n, n_mazes=n_mazes,
@@ -251,7 +265,17 @@ def main(
     # used by experiments/01_complete_injection/scripts/eval_follower.py
     # and maze/core/checkpoints.py
     n_train = len(pretok) - val_size
-    train_ds = torch.utils.data.Subset(pretok, range(n_train))
+    train_idx = range(n_train)
+    if path_len_lt:
+        # short solutions only (length-generalisation experiment): same dataset file, fewer mazes
+        plen = pretok.path_lengths(vocab[SPECIAL_TOKENS.PATH_START], vocab[SPECIAL_TOKENS.PATH_END])[:n_train]
+        keep = torch.nonzero(plen < path_len_lt).squeeze(1)
+        train_idx = keep.tolist()
+        print(f"path_len_lt {path_len_lt}: training on {len(train_idx)} of {n_train} mazes "
+              f"({len(train_idx) / max(1, n_train):.1%}; longest solution kept: "
+              f"{int(plen[keep].max()) if len(keep) else 0} cells)", flush=True)
+        assert len(train_idx) >= batch_size, f"only {len(train_idx)} mazes have a solution shorter than {path_len_lt} cells"
+    train_ds = torch.utils.data.Subset(pretok, train_idx)
     dataloader = DataLoader(
         train_ds, batch_size=batch_size, shuffle=True, num_workers=6,
         collate_fn=partial(collate_pretok, pad_id=pad_id),
@@ -273,6 +297,7 @@ def main(
     logger = WandbLogger.create(
         config={**cfg.serialize(), "injection": inj_meta,
                 "pipeline": "torch-native",
+                "path_len_lt": path_len_lt, "n_train_mazes": len(train_idx),
                 "runtime": dict(precision=precision, compile=compile,
                                 padding_mode=padding_mode)},
         project=wandb_project,

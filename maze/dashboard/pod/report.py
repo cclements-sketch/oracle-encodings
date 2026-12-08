@@ -9,7 +9,8 @@
 
   jobs     {id: {state, progress "iter i/n loss=x", n_steps, rows, dataset}}   one per /workspace/dash/runs/<id>
            dataset = sha256 of the maze dataset the run trains on (worker.sh; "" until it is built)
-           rows = eval_ckpts.py's metrics.json rows (written checkpoint by checkpoint, so partial while scoring)
+           rows = eval_ckpts.py's metrics.json rows (written checkpoint by checkpoint, so partial while scoring);
+                  runs of the length-generalisation experiment also have "short" / "long" rows (--split_len)
            n_steps = training steps taken (lines of train_loss.csv): the x position of the final checkpoint
   wandb_key   does the pod have a Weights & Biases key        finish_conf  the pod's finish.conf lines
   uploaded    run ids already uploaded to W&B and verified (pod/upload.py)

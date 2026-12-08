@@ -14,6 +14,37 @@ Per checkpoint and per world (true; phantom for grafted models):
 The eval set (n_mazes fresh mazes of this grid size, seed `seed`, + phantom
 edits) is built once per grid and cached under --eval_dir.
 
+Length generalisation (--split_len L, for runs trained with train.py --path_len_lt L):
+the true world is also reported in two parts, by the number of cells on the maze's
+solution path (origin and target included):
+  world "short"   solutions shorter than L cells  (the lengths the model trained on)
+  world "long"    solutions longer than L cells   (never trained on)
+Mazes whose solution has exactly L cells are in neither.  Both rows are cut out of
+the true world's per-maze scores, so they cost no extra forward passes.  They also
+carry the teacher-forced p_sp position by position along the path:
+  p_sp_by_step[k]  mean p_sp at the token of path step k (k = 0 at the origin), i.e.
+                   how well the model names step k + 1 (or <PATH_END> at the target)
+                   given the correct path up to step k;  None where no maze has a step k
+  n_by_step[k]     how many mazes that mean is over
+With solpath, a model trained with --path_len_lt L has seen the rotated vectors of
+steps 0 .. L - 2 only; on "long" mazes steps L - 1 and up carry vectors it never saw.
+
+Rotation offset (--shift_offsets 1,2,4,8; solpath runs only, final checkpoint only):
+for each offset s the true world is scored once more with every rotated vector of the
+graft turned s extra steps (maze/core/codes_solpath.py, "Step offset"): step k carries
+the vector of step k + s.  Mazes, prompts, token positions and solution lengths are the
+ordinary ones, so nothing but the graft's phase is new.  One row per offset:
+  world "shift<s>"      step_offset = s;  the usual columns are over every maze
+  n_seen, *_seen        over the mazes whose shifted steps s .. s + (cells - 1) are all
+                        steps the model saw in training (max_seen_step: n^2 - 1, or
+                        L - 2 with --split_len L): only the pairing of vector and
+                        step / position is new for these
+  *_seen_unshifted      the same mazes without the offset (cut from the true world)
+A model that reads the rotation scores the same with and without the offset; one that
+tied each vector to a step number or a position does not.
+--out_name NAME writes <run>/eval/NAME.json and NAME_per_maze.npz instead of metrics.json
+and per_maze.npz, to add this to a run that was scored before without losing its rows.
+
   python maze/paper/curves/eval_ckpts.py --run_dir <run> --grid_n 6
 Outputs <run>/eval/metrics.json (list of rows) and <run>/eval/per_maze.npz.
 """
@@ -220,7 +251,7 @@ class EvalSet:
             conn_t = torch.tensor(np.stack([c for _, c, _ in chunk]), dtype=torch.bool)
             end_t = torch.tensor([int(self.end_pos[i]) for i, _, _ in chunk], dtype=torch.long)
             # category masks per scored position
-            bidx, pidx, sp_rows, val_rows, maze_of_pos = [], [], [], [], []
+            bidx, pidx, sp_rows, val_rows, maze_of_pos, step_of_pos = [], [], [], [], [], []
             for k, ((i, conn, path), (_, op, plen)) in enumerate(zip(chunk, metas)):
                 target = path[-1]
                 dist = dist_to(conn, target, self.n)
@@ -239,14 +270,14 @@ class EvalSet:
                             else:
                                 va[self.coord_to_id[nb]] = True
                     bidx.append(k); pidx.append(op + step); sp_rows.append(sp); val_rows.append(va)
-                    maze_of_pos.append(i)
+                    maze_of_pos.append(i); step_of_pos.append(step)
             out.append(dict(
                 toks=toks.to(self.device), attn=attn.to(self.device),
                 conn=conn_t.to(self.device), end=end_t.to(self.device),
                 bidx=torch.tensor(bidx, device=self.device), pidx=torch.tensor(pidx, device=self.device),
                 sp=torch.tensor(np.stack(sp_rows), device=self.device),
                 va=torch.tensor(np.stack(val_rows), device=self.device),
-                maze_of_pos=np.array(maze_of_pos),
+                maze_of_pos=np.array(maze_of_pos), step_of_pos=np.array(step_of_pos),
             ))
         self._tf_cache[world] = out
         return out
@@ -269,10 +300,13 @@ class Scorer:
 
 
 @torch.no_grad()
-def score_tf(scorer, es, world, batch):
-    """Per-maze mean (p_sp, p_valid) over that maze's path positions."""
+def score_tf(scorer, es, world, batch, by_step=False):
+    """Per-maze mean (p_sp, p_valid) over that maze's path positions.
+    by_step=True also returns p_sp position by position: [n_mazes, n^2] float, entry [i, k] = p_sp
+    at the token of step k of maze i's path (k = 0 at the origin), NaN where the path has no step k."""
     n_m = len(es.seqs)
     sums = np.zeros((n_m, 2)); cnt = np.zeros(n_m)
+    steps = np.full((n_m, es.n * es.n), np.nan) if by_step else None
     for b in es.tf_batches(world, batch):
         probs = scorer.logits(b["toks"], b["attn"], b["conn"], b["end"]).float().softmax(-1)
         p = probs[b["bidx"], b["pidx"]]  # [P, V]
@@ -282,10 +316,75 @@ def score_tf(scorer, es, world, batch):
         np.add.at(sums[:, 0], b["maze_of_pos"], psp)
         np.add.at(sums[:, 1], b["maze_of_pos"], pva)
         np.add.at(cnt, b["maze_of_pos"], 1)
+        if by_step:
+            steps[b["maze_of_pos"], b["step_of_pos"]] = psp      # one position per (maze, step)
     m = cnt > 0
     per_maze = np.full((n_m, 2), np.nan)
     per_maze[m] = sums[m] / cnt[m, None]
+    if by_step:
+        return per_maze, int(cnt.sum()), steps
     return per_maze, int(cnt.sum())
+
+
+def split_rows(it, split_len, path_len, tf, steps, ro):
+    """Rows for the true world cut by solution length: "short" (< split_len cells) and "long"
+    (> split_len cells).  path_len [n_mazes] int; tf, ro as returned by score_tf / rollout for the
+    true world; steps as returned by score_tf(by_step=True).  A part with no maze gives no row."""
+    mean = lambda a: float(a.mean()) if a.size else float("nan")
+    out = []
+    for name, part in (("short", path_len < split_len), ("long", path_len > split_len)):
+        part = part & ~np.isnan(tf[:, 0])
+        if not part.any():
+            continue
+        st = steps[part]                                         # [mazes in this part, n^2]
+        have = ~np.isnan(st)
+        n_by = have.sum(0)
+        last = int(np.flatnonzero(n_by)[-1]) + 1 if n_by.any() else 0
+        p_by = np.where(have, st, 0.0).sum(0) / np.maximum(n_by, 1)
+        lenr = ro["len_ratio"][part]
+        lenr = lenr[~np.isnan(lenr)]
+        out.append(dict(
+            iteration=it, world=name, split_len=int(split_len), n_mazes=int(part.sum()), n_pos=int(have.sum()),
+            p_sp=mean(tf[part, 0]), p_valid=mean(tf[part, 1]), p_invalid=mean(1 - tf[part, 0] - tf[part, 1]),
+            solved=mean(ro["solved"][part]), reached=mean(ro["reached"][part]), clean=mean(ro["clean"][part]),
+            valid_move_frac=mean(ro["valid_move_frac"][part]), len_ratio=mean(lenr),
+            p_sp_by_step=[float(p_by[k]) if n_by[k] else None for k in range(last)],
+            n_by_step=[int(n_by[k]) for k in range(last)],
+        ))
+    return out
+
+
+def shift_row(it, offset, max_seen, path_len, tf, ro, tf0, ro0):
+    """The row of one rotation offset (module docstring).  tf, ro: score_tf / rollout of the true world
+    with the graft's rotated vectors turned `offset` extra steps; tf0, ro0: the same without the offset.
+    Mazes count as "seen" when their last shifted step, offset + cells - 1, is <= max_seen."""
+    mean = lambda a: float(a.mean()) if a.size else float("nan")
+    ok = ~np.isnan(tf[:, 0])
+    seen = ok & (path_len - 1 + offset <= max_seen)
+    lenr = ro["len_ratio"][ok]
+    lenr = lenr[~np.isnan(lenr)]
+    return dict(
+        iteration=it, world=f"shift{offset}", step_offset=int(offset), max_seen_step=int(max_seen),
+        n_mazes=int(ok.sum()), n_pos=int(path_len[ok].sum()),
+        p_sp=mean(tf[ok, 0]), p_valid=mean(tf[ok, 1]), p_invalid=mean(1 - tf[ok, 0] - tf[ok, 1]),
+        solved=mean(ro["solved"][ok]), reached=mean(ro["reached"][ok]), clean=mean(ro["clean"][ok]),
+        valid_move_frac=mean(ro["valid_move_frac"][ok]), len_ratio=mean(lenr),
+        n_seen=int(seen.sum()),
+        solved_seen=mean(ro["solved"][seen]), reached_seen=mean(ro["reached"][seen]), clean_seen=mean(ro["clean"][seen]),
+        p_sp_seen=mean(tf[seen, 0]),
+        solved_seen_unshifted=mean(ro0["solved"][seen]), p_sp_seen_unshifted=mean(tf0[seen, 0]),
+    )
+
+
+def as_ints(value) -> list[int]:
+    """A fire argument that is a number, a tuple of numbers or "1,2,4" -> [int]; "" / None -> []."""
+    if value is None or value == "" or value is False:
+        return []
+    if isinstance(value, (int, float)):
+        return [int(value)]
+    if isinstance(value, (tuple, list)):
+        return [int(x) for x in value]
+    return [int(x) for x in str(value).split(",") if str(x).strip() != ""]
 
 
 @torch.no_grad()
@@ -432,7 +531,8 @@ def load_ckpt(model_path: Path, injector_path: Path | None, device):
 def main(run_dir: str, grid_n: int, eval_dir: str = "/workspace/evalsets", n_mazes: int = 2000,
          seed: int = 4321, n_walls: int = 2, n_doors: int = 2, batch: int = 1000,
          rollout_batch: int = 2000, max_new: int | None = None, worlds: str = "auto",
-         include_final: bool = True, only_iters: str = "", kv: bool = True, verify_kv: bool = False):
+         include_final: bool = True, only_iters: str = "", kv: bool = True, verify_kv: bool = False,
+         split_len: int | None = None, shift_offsets: str = "", out_name: str = "metrics"):
     device = torch.device("cuda")
     torch.set_float32_matmul_precision("high")
     run = Path(run_dir)
@@ -444,6 +544,12 @@ def main(run_dir: str, grid_n: int, eval_dir: str = "/workspace/evalsets", n_maz
         print("dummy-data run: adjacency list blanked in every eval prompt", flush=True)
     if max_new is None:
         max_new = grid_n * grid_n + 2
+    split_len = int(split_len) if split_len else None
+    path_len = np.array([len(p) for p in es.true_path])     # cells on each maze's solution path
+    if split_len:
+        print(f"split_len {split_len}: {int((path_len < split_len).sum())} mazes with a shorter solution (short), "
+              f"{int((path_len > split_len).sum())} with a longer one (long), "
+              f"{int((path_len == split_len).sum())} of exactly that length (in neither)", flush=True)
     ck = run / "checkpoints"
     iters = sorted(int(m.group(1)) for p in ck.glob("model.iter_*.pt") if (m := re.match(r"model\.iter_(\d+)\.pt", p.name)))
     if only_iters != "":
@@ -459,6 +565,10 @@ def main(run_dir: str, grid_n: int, eval_dir: str = "/workspace/evalsets", n_maz
         jobs.append((-1, run / "model.final.pt", run / "injector.final.pt"))
     out_dir = run / "eval"
     out_dir.mkdir(exist_ok=True)
+    out_name = str(out_name)
+    npz_name = "per_maze" if out_name == "metrics" else f"{out_name}_per_maze"
+    offsets = sorted({s for s in as_ints(shift_offsets) if 0 < s <= grid_n * grid_n})
+    max_seen = split_len - 2 if split_len else grid_n * grid_n - 1      # last solution step the model trained on
     rows, per_maze = [], {}
     injected = (run / "injector.final.pt").exists() or any(p.exists() for _, _, p in jobs)
     world_list = ["true", "phantom"] if injected else ["true"]
@@ -471,7 +581,7 @@ def main(run_dir: str, grid_n: int, eval_dir: str = "/workspace/evalsets", n_maz
         model, injector = load_ckpt(mp, ip, device)
         sc = Scorer(model, injector, device)
         for world in world_list:
-            tf, n_pos = score_tf(sc, es, world, batch)
+            tf, n_pos, tf_steps = score_tf(sc, es, world, batch, by_step=True)
             if verify_kv:
                 ro_a = rollout(sc, es, world, rollout_batch, max_new, kv=False)
                 ro_b = rollout(sc, es, world, rollout_batch, max_new, kv=True)
@@ -492,10 +602,31 @@ def main(run_dir: str, grid_n: int, eval_dir: str = "/workspace/evalsets", n_maz
             print(f"  iter {it:>5} {world:8s} sp {row['p_sp']:.4f} valid {row['p_valid']:.4f} "
                   f"invalid {row['p_invalid']:.5f} solved {row['solved']:.3f} reached {row['reached']:.3f} "
                   f"[{time.time()-t0:.0f}s]", flush=True)
+            if split_len and world == "true":
+                for r in split_rows(it, split_len, path_len, tf, tf_steps, ro):
+                    rows.append(r)
+                    print(f"  iter {it:>5} {r['world']:8s} sp {r['p_sp']:.4f} solved {r['solved']:.3f} "
+                          f"reached {r['reached']:.3f} ({r['n_mazes']} mazes)", flush=True)
+            code = as_graft(injector).code if injector is not None else None
+            if offsets and world == "true" and it == -1 and getattr(code, "supports_step_offset", False):
+                # rotation offset test: the true world again, the graft's rotated vectors turned s extra steps
+                for s in offsets:
+                    code.step_offset = s
+                    try:
+                        tf_s, _ = score_tf(sc, es, "true", batch)
+                        ro_s = rollout(sc, es, "true", rollout_batch, max_new, kv=kv)
+                    finally:
+                        code.step_offset = 0
+                    r = shift_row(it, s, max_seen, path_len, tf_s, ro_s, tf, ro)
+                    rows.append(r)
+                    per_maze[f"{it}_shift{s}"] = np.stack([tf_s[:, 0], tf_s[:, 1], ro_s["solved"], ro_s["reached"], ro_s["clean"]], 1).astype(np.float32)
+                    print(f"  iter {it:>5} {r['world']:8s} sp {r['p_sp']:.4f} solved {r['solved']:.3f} | steps all seen in training "
+                          f"({r['n_seen']} mazes): solved {r['solved_seen']:.3f} vs {r['solved_seen_unshifted']:.3f} unshifted, "
+                          f"sp {r['p_sp_seen']:.4f} vs {r['p_sp_seen_unshifted']:.4f}", flush=True)
         json.dump(dict(run=run.name, grid_n=grid_n, n_mazes=n_mazes, eval_seed=seed,
-                       n_walls=n_walls, n_doors=n_doors, rows=rows), open(out_dir / "metrics.json", "w"), indent=1)
+                       n_walls=n_walls, n_doors=n_doors, split_len=split_len, shift_offsets=offsets, rows=rows), open(out_dir / f"{out_name}.json", "w"), indent=1)
         del model, injector, sc
-    np.savez_compressed(out_dir / "per_maze.npz", columns=np.array(["p_sp", "p_valid", "solved", "reached", "clean"]), **per_maze)
+    np.savez_compressed(out_dir / f"{npz_name}.npz", columns=np.array(["p_sp", "p_valid", "solved", "reached", "clean"]), path_len=path_len, **per_maze)
     print(f"done {run.name}: {len(rows)} rows in {time.time()-t0:.0f}s -> {out_dir}", flush=True)
 
 

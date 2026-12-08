@@ -101,6 +101,10 @@
           <label class="field"><span>Graft directions</span>
             <select id="mode"><option value="fixed">fixed (random, frozen)</option><option value="trainable">trainable</option></select></label>
         </div>
+        <div class="fields">
+          <label class="field wide"><span>Train only on solutions shorter than (cells) <em>0 = train on every maze</em></span><input id="path_len" type="number" min="0" max="400" step="1" value="0"></label>
+        </div>
+        <p class="hint small" id="path-len-hint">Length generalisation: with a number L here (for example 12 on a 6×6 grid), every run of these settings, the baseline included, trains only on mazes whose solution path has fewer than L cells, counting the origin and the target. Its checkpoints are then scored separately on held-out mazes with solutions shorter than L and longer than L. With <code>solpath</code> the model never sees the rotated vectors of steps L−1 and up in training, so the longer mazes show whether it learned the rotation or one answer per step.</p>
         <label class="check"><input id="baseline" type="checkbox" checked> <span>Also train the ungrafted baseline for these settings <em id="baseline-status"></em></span></label>
         <p class="hint small" id="steps-hint"></p>
       </div>
@@ -185,6 +189,7 @@
     <div id="results-empty" class="empty big" hidden>
       <p><b>No results yet.</b></p>
       <p>Solve-rate curves appear here once a run has finished training and its checkpoints are being scored.</p>
+      <p>Runs trained only on short solutions also show their solve rate on longer ones, and the accuracy along those step by step.</p>
     </div>
   </section>
 </main>

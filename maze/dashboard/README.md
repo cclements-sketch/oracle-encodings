@@ -45,6 +45,40 @@ extra setting. The compass graft never touches the adjacency list, so the graft 
 give the same graft (it is silent until the target token under either). Its chart still compares
 against the ordinary baseline, which reads the full prompt.
 
+**Length generalisation (does `solpath` learn the rotation?).** *Train only on solutions shorter than* in
+the settings takes a number L (0 = off; 12 is a reasonable start on a 6×6 grid, where roughly 55% of the
+mazes have a shorter solution and 40% a longer one). Every run queued with it, the baseline included,
+trains only on the mazes whose solution path has fewer than L cells, origin and target counted
+(`train.py --path_len_lt L`; the dataset file is the usual one, the trainer just skips the other mazes, so a
+run takes fewer steps: its `train.log` says how many mazes were kept). Run ids get `-L<L>` after the
+epochs (`g6-s0-n2000000-e1-L12-solpath-fixed-as`), so these runs never mix with the ordinary ones and have
+their own baseline. After training, `eval_ckpts.py --split_len L` scores the held-out mazes in two parts:
+solutions shorter than L (the lengths trained on) and longer than L (never trained on); mazes with exactly L
+cells are in neither.
+
+Why: `solpath` marks step k of the solution with a fixed vector rotated k times. A model trained this way
+sees the vectors of steps 0 … L−2 only. If it has learned "the next cell is the one whose vector is one
+rotation further", it can follow a longer solution; if it has learned one answer per rotated vector (or per
+token position, which is the same thing here: the prompt has a fixed length, so step k of the path always
+sits at the same position), it cannot. The baseline trained on the same short mazes shows how much of a
+drop comes from long paths by themselves: among other things the position embeddings of path positions
+past step L−1 are never trained, for either model.
+
+**Rotation offset test (`solpath`).** Scoring always asks for it (`eval_ckpts.py --shift_offsets 1,2,4,8`); it
+only does something for `solpath` runs, with or without a length limit. The final checkpoint is scored again
+with every rotated vector of the graft turned s extra steps: step k of the solution carries the vector of
+step k+s. The mazes, prompts, token positions and solution lengths are the ordinary ones, so unlike the
+length test nothing else is out of distribution: no untrained position embeddings, no solution longer than
+any trained on. The next step's vector is still the current one turned once, so a model that reads the
+rotation is unaffected; a model that tied each vector to a step number or a token position is not. The
+Results tab draws the solve rate against s over the held-out mazes whose turned steps were all seen in
+training, next to the same mazes without the turn (`shift<s>` rows of `eval/metrics.json`: `solved_seen`,
+`solved_seen_unshifted`, `n_seen`). The cleanest reading comes from a `solpath` run trained on every maze
+(length limit 0), which has seen all 36 steps. To add the test to a run that was scored before, on a pod
+that still has its `model.final.pt` and `injector.final.pt`:
+`python maze/paper/curves/eval_ckpts.py --run_dir <run> --grid_n 6 --shift_offsets 1,2,4,8 --out_name shift`
+(writes `eval/shift.json`, leaves `metrics.json` alone; add `--split_len L` for a run trained with a limit).
+
 **Several pods.** The runs to queue are spread over the pods that answer and are set up: each run goes to
 the pod with the least work waiting (its queue plus the run it is on), the lowest-numbered pod first among
 equals. With idle pods that is one run per pod, the baseline included; a pod gets a second run only when
@@ -114,6 +148,13 @@ is `eval_ckpts.py`'s `solved` in the true world: the share of 2,000 held-out maz
 rollout reaches the target with every move legal. Curves fill in while checkpoints are being scored
 (scoring starts when training ends). Everything scored is copied to `maze/dashboard/local/results/`, so
 the tab keeps working after the pod is deleted.
+
+A run of the length-generalisation experiment (see above) gets three charts instead, each grafted vs
+ungrafted: the solve rate on held-out mazes with solutions longer than L, the same for solutions shorter
+than L, and, for the last scored checkpoint, the accuracy along the longer solutions step by step: the
+teacher-forced chance of naming a correct next step at step k of the path (`p_sp_by_step` in
+`eval/metrics.json`). A dotted line marks where training solutions stopped. Steps that fewer than 20
+held-out mazes reach are not drawn.
 
 ## Files
 
