@@ -313,16 +313,18 @@ except ImportError as e:
     print(f"10. SKIPPED (transformer_lens could not be imported here: {e})")
 else:
     c = std.cfg
+    # device="cpu": TransformerLens puts a new model on the GPU when there is one, and everything else in
+    # this file is on the CPU
     tl = HookedTransformer(HookedTransformerConfig(
         n_layers=c.n_layers, d_model=c.d_model, d_head=c.d_head, n_heads=c.n_heads, d_mlp=c.d_mlp, d_vocab=c.d_vocab,
         n_ctx=c.n_ctx, act_fn="gelu", normalization_type="LN", positional_embedding_type="rotary",
-        rotary_adjacent_pairs=True, rotary_base=int(c.rope_seq_base))).eval()
+        rotary_adjacent_pairs=True, rotary_base=int(c.rope_seq_base), device="cpu")).to("cpu").eval()
     sd = torch_to_tl_state_dict(std.state_dict(), std.cfg)         # the weights rope1d shares with the standard model
     sd.pop("pos_embed.W_pos")
     missing, unexpected = tl.load_state_dict(sd, strict=False)
     assert not unexpected and all(("mask" in k or "IGNORE" in k or "rotary" in k) for k in missing), (missing, unexpected)
     with torch.no_grad():
-        d = float((tl(toks) - models["rope1d"](toks)).abs().max())
+        d = float((tl(toks).cpu() - models["rope1d"](toks)).abs().max())
     assert d < TOL, d
     print(f"10. rope1d == TransformerLens rotary (adjacent pairs, base {int(c.rope_seq_base)}): {d:.1e}")
 
