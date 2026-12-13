@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
-"""Checks for the 2D rotary positional schemes of maze/core/model.py ("rope2d", "rope2d-seq").
+"""Checks for the rotary positional schemes of maze/core/model.py ("rope1d", "rope2d", "rope2d-seq").
 
 Random small models and synthetic token streams (no dataset, no checkpoint), so this runs in seconds:
   1. layout: how a head's pairs are split between row / column / sequence index, and their frequencies
   2. the forward pass equals an independent reference that builds every attention score from the
      DIFFERENCE of the two tokens' angles (what "relative" means), for both schemes
-  3. only differences matter: moving every cell by the same (rows, cols) changes nothing; for
-     rope2d-seq, starting the sequence index somewhere else changes nothing either
-  4. rope2d has no sequence signal at all: its angles do not depend on the token's index
+  3. only differences matter: moving every cell by the same (rows, cols) changes nothing (2D
+     types); starting the sequence index somewhere else changes nothing either
+  4. rope2d has no sequence signal at all: its angles do not depend on the token's index;
+     rope1d has no cell signal at all: its angles do not depend on the token, it has no token
+     coordinates and needs none
   5. padding: "exact" and "right" agree on every real position; no mask == an all-ones mask
   6. with_positional: every weight except the positional table is carried over unchanged, and the
      "standard" model it started from still computes what it did
@@ -18,6 +20,9 @@ Random small models and synthetic token streams (no dataset, no checkpoint), so 
      pass on its own output, without a graft and with a static (edge) and a dynamic (manhattan)
      one.  Needs maze_dataset / maze_transformer to import the evaluator; skipped, and said so,
      where they are not installed.
+ 10. rope1d is ordinary RoPE: with the same weights it computes what TransformerLens's own rotary
+     model does (positional_embedding_type="rotary", rotary_adjacent_pairs=True, base 10000).
+     Skipped, and said so, where transformer_lens is not installed.
 
   python maze/core/tests/test_rope.py
 """
@@ -39,7 +44,7 @@ from maze.core.graft import (  # noqa: E402
     GraftInjector, make_code,
 )
 from maze.core.model import (  # noqa: E402
-    ROPE_TYPES, MazeGPT, MazeGPTConfig, apply_rotary, rope_frequencies, with_positional,
+    ROPE_CELL_TYPES, ROPE_TYPES, MazeGPT, MazeGPTConfig, apply_rotary, rope_frequencies, with_positional,
 )
 from maze.core.tl_bridge import (  # noqa: E402
     RotaryNotSupported, ZanjExporter, load_torch_ckpt, save_torch_ckpt, torch_to_tl_state_dict,
@@ -68,7 +73,8 @@ def reference_logits(m, toks, seq0=0):
     Re sum_pairs q_pair * conj(k_pair) * exp(1j * (angle_i - angle_j)) / attn_scale."""
     B, T = toks.shape
     H, dh = m.cfg.n_heads, m.cfg.d_head
-    coords = torch.cat((m.tok_rc[toks], (seq0 + torch.arange(T)).float()[None, :, None].expand(B, T, 1)), -1)
+    cell = m.tok_rc[toks] if m.cfg.rope_uses_cells else torch.zeros(B, T, 2)
+    coords = torch.cat((cell, (seq0 + torch.arange(T)).float()[None, :, None].expand(B, T, 1)), -1)
     ang = coords @ m.rope_freqs
     rel = torch.exp(1j * (ang[:, None, :, None, :] - ang[:, None, None, :, :]))      # [B, 1, Tq, Tk, pairs]
     causal = torch.ones(T, T).tril().bool()
@@ -91,7 +97,8 @@ toks = torch.randint(0, V, (6, 24))
 std_logits = std(toks)
 
 # ---- 1. layout ---------------------------------------------------------------------------
-for pos_type, d_head, want in (("rope2d", 16, (4, 4, 0)), ("rope2d-seq", 16, (2, 2, 4)), ("rope2d", 4, (1, 1, 0)),
+for pos_type, d_head, want in (("rope1d", 16, (0, 0, 8)), ("rope1d", 2, (0, 0, 1)), ("rope1d", 6, (0, 0, 3)),
+                               ("rope2d", 16, (4, 4, 0)), ("rope2d-seq", 16, (2, 2, 4)), ("rope2d", 4, (1, 1, 0)),
                                ("rope2d-seq", 8, (1, 1, 2)), ("rope2d", 6, (1, 2, 0)), ("rope2d-seq", 12, (1, 2, 3))):
     cfg = MazeGPTConfig(d_model=d_head * 2, d_head=d_head, n_heads=2, positional_embedding_type=pos_type)
     assert cfg.rope_pairs() == want, (pos_type, d_head, cfg.rope_pairs())
@@ -104,7 +111,8 @@ for pos_type, d_head, want in (("rope2d", 16, (4, 4, 0)), ("rope2d-seq", 16, (2,
         if len(row):
             assert abs(float(row[0]) - 1.0) < 1e-6 and bool((row[1:] < row[:-1]).all()), "1 rad per step first, then slower"
 for bad in (dict(d_head=2, positional_embedding_type="rope2d"), dict(d_head=6, positional_embedding_type="rope2d-seq"),
-            dict(d_head=5, positional_embedding_type="rope2d"), dict(positional_embedding_type="rotary")):
+            dict(d_head=5, positional_embedding_type="rope2d"), dict(d_head=3, positional_embedding_type="rope1d"),
+            dict(positional_embedding_type="rotary")):
     try:
         MazeGPTConfig(d_model=bad.get("d_head", 16) * 2, n_heads=2, **bad)
     except AssertionError:
@@ -121,21 +129,25 @@ print("1. pair layout, frequencies, apply_rotary OK")
 
 models = {}
 for pos_type in ROPE_TYPES:
-    m = with_positional(std, pos_type, id_to_coord).eval()
+    cells = pos_type in ROPE_CELL_TYPES                            # does this type turn by the maze cell?
+    m = with_positional(std, pos_type, id_to_coord if cells else None).eval()
     models[pos_type] = m
     logits = m(toks)
+    assert m.cfg.rope_uses_cells == cells
 
     # ---- 2. the reference -----------------------------------------------------------------
     d = float((reference_logits(m, toks) - logits).abs().max())
     assert d < TOL, (pos_type, d)
 
     # ---- 3. only differences matter ---------------------------------------------------------
-    cell_toks = torch.randint(COORD0, V, (6, 24))                  # cell tokens only: every token moves
-    moved = with_positional(std, pos_type, {i: (r + 3, c + 11) for i, (r, c) in id_to_coord.items()}).eval()
-    d_cell = float((moved(cell_toks) - m(cell_toks)).abs().max())
-    assert d_cell < TOL, (pos_type, d_cell)
-    d_mixed = float((moved(toks) - logits).abs().max())            # special tokens stay at (0, 0): now it matters
-    assert d_mixed > 1e-3, (pos_type, d_mixed)
+    d_cell = 0.0
+    if cells:
+        cell_toks = torch.randint(COORD0, V, (6, 24))              # cell tokens only: every token moves
+        moved = with_positional(std, pos_type, {i: (r + 3, c + 11) for i, (r, c) in id_to_coord.items()}).eval()
+        d_cell = float((moved(cell_toks) - m(cell_toks)).abs().max())
+        assert d_cell < TOL, (pos_type, d_cell)
+        d_mixed = float((moved(toks) - logits).abs().max())        # special tokens stay at (0, 0): now it matters
+        assert d_mixed > 1e-3, (pos_type, d_mixed)
     d_seq = float((reference_logits(m, toks, seq0=37) - logits).abs().max())
     assert d_seq < TOL, (pos_type, d_seq)
 
@@ -148,13 +160,22 @@ for pos_type in ROPE_TYPES:
         assert n_seq == 0 and torch.equal(cos_a, cos_b) and torch.equal(sin_a, sin_b), "rope2d has no sequence signal"
     else:
         assert n_seq > 0 and not torch.equal(cos_a[..., n_row + n_col:], cos_b[..., n_row + n_col:])
-    special = toks < COORD0
-    assert bool((cos_a[..., : n_row + n_col][special] == 1).all()), "tokens that name no cell are not turned"
-    # one cell, read back from its angles: the first pair of each axis turns 1 rad per row / column
-    r, c = 3, 4
-    cos_c, sin_c = m.rotary(torch.tensor([[tok_of[(r, c)]]]), torch.zeros(1, dtype=torch.long))
-    assert abs(float(torch.atan2(sin_c[0, 0, 0], cos_c[0, 0, 0])) - ((r + torch.pi) % (2 * torch.pi) - torch.pi)) < 1e-5
-    assert abs(float(torch.atan2(sin_c[0, 0, n_row], cos_c[0, 0, n_row])) - ((c + torch.pi) % (2 * torch.pi) - torch.pi)) < 1e-5
+    if cells:
+        special = toks < COORD0
+        assert bool((cos_a[..., : n_row + n_col][special] == 1).all()), "tokens that name no cell are not turned"
+        # one cell, read back from its angles: the first pair of each axis turns 1 rad per row / column
+        r, c = 3, 4
+        cos_c, sin_c = m.rotary(torch.tensor([[tok_of[(r, c)]]]), torch.zeros(1, dtype=torch.long))
+        assert abs(float(torch.atan2(sin_c[0, 0, 0], cos_c[0, 0, 0])) - ((r + torch.pi) % (2 * torch.pi) - torch.pi)) < 1e-5
+        assert abs(float(torch.atan2(sin_c[0, 0, n_row], cos_c[0, 0, n_row])) - ((c + torch.pi) % (2 * torch.pi) - torch.pi)) < 1e-5
+    else:
+        # rope1d: the token plays no part, every pair turns with the index, pair 0 by 1 rad per step
+        assert n_row == n_col == 0 and n_seq == m.cfg.d_head // 2
+        other = torch.randint(0, V, toks.shape)
+        cos_o, sin_o = m.rotary(other, torch.arange(24))
+        assert torch.equal(cos_a, cos_o) and torch.equal(sin_a, sin_o), "rope1d must not look at the token"
+        want = torch.arange(24).float()[:, None] * 10000.0 ** (-torch.arange(n_seq).float() / n_seq)
+        assert torch.allclose(cos_a[0], want.cos(), atol=1e-5) and torch.allclose(sin_a[0], want.sin(), atol=1e-5)
 
     # ---- 5. padding ---------------------------------------------------------------------------
     attn = torch.ones_like(toks)
@@ -179,7 +200,7 @@ for pos_type in ROPE_TYPES:
     sd_std, sd = std.state_dict(), m.state_dict()
     assert not any(k.startswith("pos_embed") for k in sd) and "pos_embed.weight" in sd_std
     assert all(torch.equal(sd[k], sd_std[k]) for k in sd_std if not k.startswith("pos_embed"))
-    assert set(sd) - set(sd_std) == {"rope_freqs", "tok_rc", "tok_rc_set"}
+    assert set(sd) - set(sd_std) == ({"rope_freqs", "tok_rc", "tok_rc_set"} if cells else {"rope_freqs"})
     assert m.n_params == std.n_params - std.cfg.n_ctx * std.cfg.d_model
     assert with_positional(m, pos_type) is m
     try:
@@ -196,15 +217,24 @@ for pos_type in ROPE_TYPES:
     with tempfile.TemporaryDirectory() as tmp:
         path = save_torch_ckpt(_pl.Path(tmp) / "model.pt", m, {"iteration": 3})
         back, meta = load_torch_ckpt(path)
-        assert back.cfg == m.cfg and meta["iteration"] == 3 and bool(back.tok_rc_set)
-        assert torch.equal(back.tok_rc, m.tok_rc) and torch.equal(back(toks), logits)
+        assert back.cfg == m.cfg and meta["iteration"] == 3 and torch.equal(back(toks), logits)
+        assert not cells or (bool(back.tok_rc_set) and torch.equal(back.tok_rc, m.tok_rc))
     bare = MazeGPT(m.cfg)
-    try:
-        bare(toks)
-    except AssertionError as e:
-        assert "set_token_coords" in str(e)
+    if cells:
+        try:
+            bare(toks)
+        except AssertionError as e:
+            assert "set_token_coords" in str(e)
+        else:
+            raise AssertionError("a 2D rotary model without token coordinates must refuse to run")
     else:
-        raise AssertionError("a rotary model without token coordinates must refuse to run")
+        bare(toks)                                                 # rope1d needs nothing from the tokenizer
+        try:
+            bare.set_token_coords(id_to_coord)
+        except AssertionError:
+            pass
+        else:
+            raise AssertionError("rope1d has no token coordinates to set")
     try:
         m.pos_embed
     except AttributeError as e:
@@ -274,6 +304,26 @@ else:
                     if t == PATH_END:
                         break
             assert ok == tot and tot >= B, (pos_type, code_name, ok, tot)
-    print("9. greedy_kv == full forward for standard / rope2d / rope2d-seq, with no graft, edge and manhattan")
+    print("9. greedy_kv == full forward for standard / rope1d / rope2d / rope2d-seq, with no graft, edge and manhattan")
+
+# ---- 10. rope1d against TransformerLens's rotary model ----------------------------------------
+try:
+    from transformer_lens import HookedTransformer, HookedTransformerConfig  # noqa: E402
+except ImportError as e:
+    print(f"10. SKIPPED (transformer_lens could not be imported here: {e})")
+else:
+    c = std.cfg
+    tl = HookedTransformer(HookedTransformerConfig(
+        n_layers=c.n_layers, d_model=c.d_model, d_head=c.d_head, n_heads=c.n_heads, d_mlp=c.d_mlp, d_vocab=c.d_vocab,
+        n_ctx=c.n_ctx, act_fn="gelu", normalization_type="LN", positional_embedding_type="rotary",
+        rotary_adjacent_pairs=True, rotary_base=int(c.rope_seq_base))).eval()
+    sd = torch_to_tl_state_dict(std.state_dict(), std.cfg)         # the weights rope1d shares with the standard model
+    sd.pop("pos_embed.W_pos")
+    missing, unexpected = tl.load_state_dict(sd, strict=False)
+    assert not unexpected and all(("mask" in k or "IGNORE" in k or "rotary" in k) for k in missing), (missing, unexpected)
+    with torch.no_grad():
+        d = float((tl(toks) - models["rope1d"](toks)).abs().max())
+    assert d < TOL, d
+    print(f"10. rope1d == TransformerLens rotary (adjacent pairs, base {int(c.rope_seq_base)}): {d:.1e}")
 
 print("ALL ROPE TESTS PASSED")

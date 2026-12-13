@@ -10,7 +10,8 @@
 #                solution path has fewer than L cells (train.py --path_len_lt L), and score the checkpoints on held-out
 #                mazes with shorter and with longer solutions separately (eval_ckpts.py --split_len L).  Run ids carry -L<L>.
 #     pos        optional, missing = standard.  The model's positional embedding (train.py --pos_emb): standard (learned
-#                absolute table) | rope2d | rope2d-seq (2D rotary, maze/core/model.py).  Run ids carry -rope2d / -rope2dseq.
+#                absolute table) | rope1d (ordinary RoPE over the sequence index) | rope2d | rope2d-seq (2D rotary),
+#                see maze/core/model.py.  Run ids carry -rope1d / -rope2d / -rope2dseq.
 #                A rotary run writes torch checkpoints only (no .zanj: train.py skips it and says so in train.log);
 #                eval_ckpts.py reads the scheme from the checkpoint, so scoring needs no flag.
 # Scoring always asks for the rotation offset test (eval_ckpts.py --shift_offsets 1,2,4,8); only solpath runs have
@@ -24,7 +25,7 @@
 cd /workspace; export PYTHONUNBUFFERED=1
 id=$1; g=$2; s=$3; code=$4; m=$5; st=$6; E=$7; N=$8; CK=$9; L=${10:-0}; P=${11:-standard}
 case "$L" in ''|*[!0-9]*) L=0;; esac
-case "$P" in rope2d|rope2d-seq) ;; *) P=standard;; esac
+case "$P" in rope1d|rope2d|rope2d-seq) ;; *) P=standard;; esac
 ROOT=/workspace/dash; JOB=$ROOT/runs/$id; ST=$ROOT/STATUS
 mkdir -p "$JOB" /workspace/data/reproducible /workspace/evalsets
 [ -f "$JOB/DONE" ] && { echo "[$(date +%H:%M:%S)] $id already done, skipped" >> $ST; exit 0; }

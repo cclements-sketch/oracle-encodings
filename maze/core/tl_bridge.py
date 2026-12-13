@@ -30,8 +30,9 @@ Both directions are permutes/reshapes/transposes only -- no arithmetic -- so
 Gotcha (MIGRATION_SPEC): `maze_transformer.training.config` must be imported
 before `ZANJ().read()`, otherwise the model class is not registered.
 
-Rotary models (`positional_embedding_type` "rope2d" / "rope2d-seq", see
-`maze/core/model.py`) are torch-only: TransformerLens cannot express them, so
+Rotary models (`positional_embedding_type` "rope1d" / "rope2d" / "rope2d-seq",
+see `maze/core/model.py`) are torch-only: TransformerLens cannot express the 2D
+ones, and the conversion of rope1d to TL's own 1D rotary is not written, so
 every torch -> TL / ZANJ function here raises `RotaryNotSupported` for one.
 `save_torch_ckpt` / `load_torch_ckpt` work for every model.
 """
@@ -59,7 +60,10 @@ def require_standard(cfg: MazeGPTConfig, what: str) -> None:
     if cfg.uses_rope:
         raise RotaryNotSupported(
             f"{what}: this model has positional_embedding_type={cfg.positional_embedding_type!r}, which "
-            "TransformerLens cannot express (its rotary embedding is 1D, over the sequence index). Use the torch "
+            + ("this repo cannot convert to TransformerLens yet (TL has a 1D rotary embedding, but the conversion "
+               "is not written). " if not cfg.rope_uses_cells else
+               "TransformerLens cannot express (its rotary embedding is 1D, over the sequence index). ")
+            + "Use the torch "
             "checkpoint (model.*.pt, tl_bridge.load_torch_ckpt) and the torch-native evaluator "
             "(maze/paper/curves/eval_ckpts.py) instead."
         )

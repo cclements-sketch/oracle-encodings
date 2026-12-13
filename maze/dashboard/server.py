@@ -31,9 +31,9 @@ Rotation offset test (solpath runs; eval_ckpts.py --shift_offsets, always asked 
   against s next to the same mazes without the turn (shift_profile()).
 
 Positional embedding (the "Positional embedding" setting): the model every run of the settings is built with,
-  the baseline included.  "standard" is the learned absolute table of the jirpy model; "rope2d" and "rope2d-seq"
-  are the 2D rotary models of maze/core/model.py (train.py --pos_emb).  Run ids of rotary runs carry -rope2d /
-  -rope2dseq before the code (g6-s0-n2000000-e1-rope2d-manhattan-fixed-ae), so they are a setup of their own:
+  the baseline included.  "standard" is the learned absolute table of the jirpy model; "rope1d" is ordinary RoPE
+  over the sequence index, "rope2d" and "rope2d-seq" are the 2D rotary models of maze/core/model.py
+  (train.py --pos_emb).  Run ids of rotary runs carry -rope1d / -rope2d / -rope2dseq before the code (g6-s0-n2000000-e1-rope2d-manhattan-fixed-ae), so they are a setup of their own:
   a grafted rotary model is compared with the ungrafted rotary baseline, never with a standard one.
 
 Pod layout: code in /workspace/maze, everything this dashboard writes in /workspace/dash (see pod/worker.sh).
@@ -81,9 +81,9 @@ REMOTE_POD = "/workspace/maze/dashboard/pod"
 ACTIVE = ("testing", "dataset", "training", "evaluating")
 # train.py --pos_emb value -> what a run id carries for it (nothing for the standard model, so the ids of
 # runs made before the setting existed still mean what they meant)
-POS_SHORT = {"standard": "", "rope2d": "rope2d", "rope2d-seq": "rope2dseq"}
+POS_SHORT = {"standard": "", "rope1d": "rope1d", "rope2d": "rope2d", "rope2d-seq": "rope2dseq"}
 POS_LONG = {v: k for k, v in POS_SHORT.items()}
-JOB_RE = re.compile(r"^g(\d+)-s(\d+)-n(\d+)-e(\d+)(?:-L(\d+))?(?:-(rope2d|rope2dseq))?"
+JOB_RE = re.compile(r"^g(\d+)-s(\d+)-n(\d+)-e(\d+)(?:-L(\d+))?(?:-(rope1d|rope2d|rope2dseq))?"
                     r"-(?:base|([a-z0-9]+)-(fixed|trainable)-(ae|oe|as))$")
 START_SHORT = {"adjlist_start": "as", "adjlist_end": "ae", "origin_end": "oe"}     # graft.py START_RULES -> run-id suffix
 TEXT_SUFFIXES = {".py", ".sh", ".md", ".txt", ".json", ".toml", ".cfg", ".yaml", ".yml", ".lock", ".ini"}

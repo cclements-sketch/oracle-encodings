@@ -11,8 +11,8 @@ const STATE_LABEL = {
 const START_LABEL = { ae: "<ADJLIST_END>", oe: "<ORIGIN_END>", as: "<ADJLIST_START>" };
 // The model's positional embedding (train.py --pos_emb), as server.py names it: what a run id carries for it
 // (nothing for the standard model) and how the page calls it.
-const POS_SHORT = { standard: "", rope2d: "rope2d", "rope2d-seq": "rope2dseq" };
-const POS_LABEL = { standard: "learned absolute positions", rope2d: "2D RoPE (row, column)", "rope2d-seq": "2D RoPE + sequence index" };
+const POS_SHORT = { standard: "", rope1d: "rope1d", rope2d: "rope2d", "rope2d-seq": "rope2dseq" };
+const POS_LABEL = { standard: "learned absolute positions", rope1d: "1D RoPE (sequence index)", rope2d: "2D RoPE (row, column)", "rope2d-seq": "2D RoPE + sequence index" };
 const posNote = (pos) => (pos && pos !== "standard" ? `, ${POS_LABEL[pos] || pos}` : "");
 
 let codes = [];        // experiments found in maze/core/codes_*.py
@@ -564,7 +564,7 @@ async function sync(quiet = true) {
 
 // ------------------------------------------------------------------------------------- results tab
 function groupLabel(g) {
-  const m = g.match(/^g(\d+)-s(\d+)-n(\d+)-e(\d+)(?:-L(\d+))?(?:-(rope2d|rope2dseq))?$/);
+  const m = g.match(/^g(\d+)-s(\d+)-n(\d+)-e(\d+)(?:-L(\d+))?(?:-(rope1d|rope2d|rope2dseq))?$/);
   if (!m) return g;
   const pos = Object.keys(POS_SHORT).find((k) => POS_SHORT[k] === (m[6] || ""));
   return `${m[1]}×${m[1]} grid · seed ${m[2]} · ${num(m[3])} mazes · ${m[4]} epoch${m[4] === "1" ? "" : "s"}`

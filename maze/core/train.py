@@ -62,15 +62,17 @@ Training-set filter (orthogonal to everything above; baseline runs take it too):
 
 Positional scheme of the model (orthogonal to everything above; baseline runs take it too):
   --pos_emb standard                        learned absolute positional embeddings (default; the jirpy model)
+  --pos_emb rope1d                          ordinary 1D RoPE instead: no positional table, every attention layer
+                                            turns its queries and keys by the token's index in the sequence
   --pos_emb rope2d                          2D rotary embedding instead: no positional table, every attention
                                             layer turns its queries and keys by the (row, col) of the maze cell
                                             the token names (maze/core/model.py).  The model is told nothing
                                             about where a token is in the sequence
   --pos_emb rope2d-seq                      the same on half of each head's rotary pairs; the other half turn
                                             with the token's index in the sequence (ordinary 1D RoPE)
-                                            Rotary runs are torch-only: no .zanj is written (TransformerLens has
-                                            no such model), so score them with maze/paper/curves/eval_ckpts.py.
-                                            The run tag and the model name get "-rope2d" / "-rope2dseq".
+                                            Rotary runs are torch-only: no .zanj is written (they are not converted
+                                            to TransformerLens), so score them with maze/paper/curves/eval_ckpts.py.
+                                            The run tag and the model name get "-rope1d" / "-rope2d" / "-rope2dseq".
                                             The token embedding, blocks and unembedding start from the same
                                             numbers as the standard model with the same seed.
   --rope_grid_base B / --rope_seq_base B    frequency bases of the row / column pairs (100) and of the
@@ -126,7 +128,7 @@ from maze.core.graft import GraftInjector, code_dummy_data, default_start, make_
 from maze.core.tl_bridge import ZanjExporter, save_torch_ckpt, tl_to_torch
 
 PRECISIONS = ("fp32-tf32", "bf16")
-POS_TAG = {"standard": "", "rope2d": "-rope2d", "rope2d-seq": "-rope2dseq"}   # --pos_emb -> run tag / model name suffix
+POS_TAG = {"standard": "", "rope1d": "-rope1d", "rope2d": "-rope2d", "rope2d-seq": "-rope2dseq"}   # --pos_emb -> run tag / model name suffix
 GRAFT_CODES = ("vertex", "degree", "ego", "manhattan", "compass", "compassdummy", "solpath", "solmem", "axdeg", "axdeg1h", "edge-oe")  # edge-oe = EdgeCode through GraftInjector (for origin_end timing)  # GraftInjector codes; edge / onion-* keep their legacy injectors
 
 
@@ -181,9 +183,9 @@ def main(
                                      # Use a dataset_base_path of its own: an existing pretok file is reused as it is.
     path_len_lt: int | None = None,  # train only on mazes whose solution path has fewer than this many cells (origin and
                                      # target included); None / 0 = every maze.  Same dataset file, fewer steps per epoch.
-    pos_emb: str = "standard",       # standard | rope2d | rope2d-seq: the model's positional scheme (module docstring)
-    rope_grid_base: float = 100.0,   # rotary only: frequency base of the row / column pairs
-    rope_seq_base: float = 10000.0,  # rope2d-seq only: frequency base of the sequence-index pairs
+    pos_emb: str = "standard",       # standard | rope1d | rope2d | rope2d-seq: the model's positional scheme (module docstring)
+    rope_grid_base: float = 100.0,   # rope2d / rope2d-seq: frequency base of the row / column pairs
+    rope_seq_base: float = 10000.0,  # rope1d / rope2d-seq: frequency base of the sequence-index pairs
 ):
     assert inject in ("none", "fixed", "trainable")
     assert feature_mode == "complete", "fast pipeline implements complete mode"
@@ -349,7 +351,7 @@ def main(
         model = with_positional(model, pos_emb, id_to_coord,
                                 rope_grid_base=float(rope_grid_base), rope_seq_base=float(rope_seq_base)).train()
         if save_zanj or zanj_final:
-            logger.progress(f"--pos_emb {pos_emb}: TransformerLens has no such model, so no .zanj is written "
+            logger.progress(f"--pos_emb {pos_emb}: rotary models are not converted to TransformerLens, so no .zanj is written "
                             "(torch checkpoints only; score them with maze/paper/curves/eval_ckpts.py)")
         save_zanj = zanj_final = False
         tl_init = None

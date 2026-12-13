@@ -46,8 +46,8 @@ tied each vector to a step number or a position does not.
 and per_maze.npz, to add this to a run that was scored before without losing its rows.
 
 Positional scheme: read from each checkpoint (model_cfg.positional_embedding_type), nothing to pass.
-A rotary model (train.py --pos_emb rope2d | rope2d-seq) is scored the same way; the KV-cache decoder
-turns each layer's queries and keys by the token's maze cell (and sequence index) and caches the
+A rotary model (train.py --pos_emb rope1d | rope2d | rope2d-seq) is scored the same way; the KV-cache decoder
+turns each layer's queries and keys by the token's sequence index and / or maze cell and caches the
 turned keys.  metrics.json records the scheme as "pos_emb".
 
   python maze/paper/curves/eval_ckpts.py --run_dir <run> --grid_n 6

@@ -109,11 +109,12 @@
           <label class="field wide"><span>Positional embedding <em>of every run of these settings, the baseline included</em></span>
             <select id="pos">
               <option value="standard">Learned absolute positions (standard)</option>
+              <option value="rope1d">1D RoPE: rotate by the token's position in the sequence</option>
               <option value="rope2d">2D RoPE: rotate by the token's maze cell (row, column)</option>
               <option value="rope2d-seq">2D RoPE + sequence index: half the pairs by cell, half by position in the sequence</option>
             </select></label>
         </div>
-        <p class="hint small" id="pos-hint">With 2D RoPE the model has no positional table: every attention layer turns its queries and keys by the row and column of the maze cell a token names, so attention depends on how far apart two cells are on the grid. Tokens that name no cell are not turned. Plain 2D RoPE tells the model nothing about the order of the tokens; the second variant adds the token's index in the sequence on half of each head's pairs. Run ids get <code>-rope2d</code> or <code>-rope2dseq</code>, and a grafted run is compared with the ungrafted baseline of the same kind. These runs keep torch checkpoints only (no <code>.zanj</code>).</p>
+        <p class="hint small" id="pos-hint">With RoPE the model has no positional table: every attention layer turns its queries and keys instead, so attention depends on how far apart two tokens are. 1D RoPE is the ordinary kind and measures that distance along the sequence. 2D RoPE measures it on the grid, by the row and column of the maze cell a token names; tokens that name no cell are not turned, and the model is told nothing about the order of the tokens. The last variant splits each head's pairs, half by cell and half by position in the sequence. Run ids get <code>-rope1d</code>, <code>-rope2d</code> or <code>-rope2dseq</code>, and a grafted run is compared with the ungrafted baseline of the same kind. These runs keep torch checkpoints only (no <code>.zanj</code>).</p>
         <label class="check"><input id="baseline" type="checkbox" checked> <span>Also train the ungrafted baseline for these settings <em id="baseline-status"></em></span></label>
         <p class="hint small" id="steps-hint"></p>
       </div>
