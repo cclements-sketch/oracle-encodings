@@ -30,6 +30,12 @@ Rotation offset test (solpath runs; eval_ckpts.py --shift_offsets, always asked 
   checkpoint scored again with every rotated vector turned s extra steps.  The Results tab shows the solve rate
   against s next to the same mazes without the turn (shift_profile()).
 
+Positional embedding (the "Positional embedding" setting): the model every run of the settings is built with,
+  the baseline included.  "standard" is the learned absolute table of the jirpy model; "rope2d" and "rope2d-seq"
+  are the 2D rotary models of maze/core/model.py (train.py --pos_emb).  Run ids of rotary runs carry -rope2d /
+  -rope2dseq before the code (g6-s0-n2000000-e1-rope2d-manhattan-fixed-ae), so they are a setup of their own:
+  a grafted rotary model is compared with the ungrafted rotary baseline, never with a standard one.
+
 Pod layout: code in /workspace/maze, everything this dashboard writes in /workspace/dash (see pod/worker.sh).
 """
 
@@ -73,7 +79,12 @@ REMOTE_DASH = "/workspace/dash"
 SETUP_MARK = "/root/.maze-dashboard-setup-ok"
 REMOTE_POD = "/workspace/maze/dashboard/pod"
 ACTIVE = ("testing", "dataset", "training", "evaluating")
-JOB_RE = re.compile(r"^g(\d+)-s(\d+)-n(\d+)-e(\d+)(?:-L(\d+))?-(?:base|([a-z0-9]+)-(fixed|trainable)-(ae|oe|as))$")
+# train.py --pos_emb value -> what a run id carries for it (nothing for the standard model, so the ids of
+# runs made before the setting existed still mean what they meant)
+POS_SHORT = {"standard": "", "rope2d": "rope2d", "rope2d-seq": "rope2dseq"}
+POS_LONG = {v: k for k, v in POS_SHORT.items()}
+JOB_RE = re.compile(r"^g(\d+)-s(\d+)-n(\d+)-e(\d+)(?:-L(\d+))?(?:-(rope2d|rope2dseq))?"
+                    r"-(?:base|([a-z0-9]+)-(fixed|trainable)-(ae|oe|as))$")
 START_SHORT = {"adjlist_start": "as", "adjlist_end": "ae", "origin_end": "oe"}     # graft.py START_RULES -> run-id suffix
 TEXT_SUFFIXES = {".py", ".sh", ".md", ".txt", ".json", ".toml", ".cfg", ".yaml", ".yml", ".lock", ".ini"}
 
@@ -553,11 +564,12 @@ def parse_job(job_id: str) -> dict | None:
     m = JOB_RE.match(job_id)
     if not m:
         return None
-    g, s, n, e, plen, code, mode, start = m.groups()
+    g, s, n, e, plen, pos, code, mode, start = m.groups()
     return {"id": job_id, "grid": int(g), "seed": int(s), "n_mazes": int(n), "epochs": int(e),
             "path_len": int(plen or 0),     # L of the length-generalisation experiment; 0 = trained on every maze
+            "pos": POS_LONG[pos or ""],     # the model's positional embedding (train.py --pos_emb)
             "code": code or "base", "mode": mode or "none", "start": start or "ae",
-            "group": f"g{g}-s{s}-n{n}-e{e}" + (f"-L{plen}" if plen else "")}
+            "group": f"g{g}-s{s}-n{n}-e{e}" + (f"-L{plen}" if plen else "") + (f"-{pos}" if pos else "")}
 
 
 def series(rows: list[dict], n_steps: int | None, world: str = "true") -> list[list[float]]:
@@ -754,12 +766,15 @@ def launch(body: dict) -> dict:
     if plen and not 3 <= plen <= g * g:
         raise ValueError(f"'Train only on solutions shorter than' must be 0 (off) or between 3 and {g * g} "
                          f"(a {g}x{g} solution has at most {g * g} cells).")
+    pos = body.get("pos") or "standard"     # the model's positional embedding, for every run of these settings
+    if pos not in POS_SHORT:
+        raise ValueError(f"Unknown positional embedding {pos!r}; pick one of: {', '.join(POS_SHORT)}.")
     starts = body.get("starts")             # {code: "ae" | "oe" | "as"}, one "Graft starts at" choice per code
     starts = starts if isinstance(starts, dict) else {}
     if not codes and not body.get("baseline"):
         raise ValueError("Tick at least one experiment.")
 
-    group = f"g{g}-s{s}-n{n}-e{e}" + (f"-L{plen}" if plen else "")
+    group = f"g{g}-s{s}-n{n}-e{e}" + (f"-L{plen}" if plen else "") + (f"-{POS_SHORT[pos]}" if POS_SHORT[pos] else "")
     wanted = []
     if body.get("baseline", True):
         wanted.append((f"{group}-base", "base", "none", "ae"))
@@ -798,7 +813,7 @@ def launch(body: dict) -> dict:
         i = min(ready, key=lambda k: (load[k], k))
         load[i] += 1
         assigned[job_id] = i
-        lines[i].append(f"{job_id} {g} {s} {code} {m} {st} {e} {n} {ck} {plen}")
+        lines[i].append(f"{job_id} {g} {s} {code} {m} {st} {e} {n} {ck} {plen} {pos}")
 
     def queue_on(i):
         FINISHER.push(i)    # a fresh pod has not been told what to do when the runs finish

@@ -29,6 +29,11 @@ Both directions are permutes/reshapes/transposes only -- no arithmetic -- so
 
 Gotcha (MIGRATION_SPEC): `maze_transformer.training.config` must be imported
 before `ZANJ().read()`, otherwise the model class is not registered.
+
+Rotary models (`positional_embedding_type` "rope2d" / "rope2d-seq", see
+`maze/core/model.py`) are torch-only: TransformerLens cannot express them, so
+every torch -> TL / ZANJ function here raises `RotaryNotSupported` for one.
+`save_torch_ckpt` / `load_torch_ckpt` work for every model.
 """
 
 from __future__ import annotations
@@ -46,6 +51,20 @@ from maze.core.teacher import MazeTeacher
 CKPT_FORMAT = "maze.core.model/v1"
 
 
+class RotaryNotSupported(NotImplementedError):
+    """A rotary MazeGPT was handed to something that needs TransformerLens / ZANJ."""
+
+
+def require_standard(cfg: MazeGPTConfig, what: str) -> None:
+    if cfg.uses_rope:
+        raise RotaryNotSupported(
+            f"{what}: this model has positional_embedding_type={cfg.positional_embedding_type!r}, which "
+            "TransformerLens cannot express (its rotary embedding is 1D, over the sequence index). Use the torch "
+            "checkpoint (model.*.pt, tl_bridge.load_torch_ckpt) and the torch-native evaluator "
+            "(maze/paper/curves/eval_ckpts.py) instead."
+        )
+
+
 # ---------------------------------------------------------------- state dicts
 
 
@@ -54,6 +73,7 @@ def torch_to_tl_state_dict(
 ) -> dict[str, torch.Tensor]:
     """MazeGPT state dict -> HookedTransformer state dict (params only; the
     `attn.mask` / `attn.IGNORE` buffers are left to the TL model itself)."""
+    require_standard(cfg, "torch -> TransformerLens")
     H, Dh, D = cfg.n_heads, cfg.d_head, cfg.d_model
     HDh = H * Dh
     out: dict[str, torch.Tensor] = {
@@ -93,6 +113,7 @@ def tl_to_torch_state_dict(
     sd: dict[str, torch.Tensor], cfg: MazeGPTConfig
 ) -> dict[str, torch.Tensor]:
     """HookedTransformer state dict -> MazeGPT state dict (inverse of above)."""
+    require_standard(cfg, "TransformerLens -> torch")
     H, Dh, D = cfg.n_heads, cfg.d_head, cfg.d_model
     out: dict[str, torch.Tensor] = {
         "embed.weight": sd["embed.W_E"],
@@ -227,6 +248,7 @@ def load_as_tl(path, config_holder=None, device="cpu"):
     d = torch.load(path, map_location="cpu", weights_only=False)
     assert d.get("format") == CKPT_FORMAT, f"not a {CKPT_FORMAT} checkpoint: {path}"
     cfg = MazeGPTConfig.from_dict(d["model_cfg"])
+    require_standard(cfg, f"load_as_tl({path.name})")
     return torch_to_tl(d["state_dict"], cfg, config_holder, device=device)
 
 
@@ -239,6 +261,7 @@ def torch_to_tl(model_or_sd, cfg=None, config_holder=None, device="cpu"):
     else:
         assert cfg is not None, "pass cfg when converting a bare state dict"
         sd = model_or_sd
+    require_standard(cfg, "torch_to_tl")
     tl = _make_tl_model(config_holder)
     assert MazeGPTConfig.from_tl_cfg(tl.cfg) == cfg, (
         "config_holder architecture does not match the torch model:\n"
@@ -296,6 +319,7 @@ class ZanjExporter:
         return self._tl
 
     def to_tl(self, model: MazeGPT):
+        require_standard(model.cfg, "ZANJ export")
         full = self.tl.state_dict()
         full.update(torch_to_tl_state_dict(model.state_dict(), model.cfg))
         nn.Module.load_state_dict(self.tl, full, strict=True)

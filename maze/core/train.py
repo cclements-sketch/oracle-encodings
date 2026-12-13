@@ -60,6 +60,22 @@ Training-set filter (orthogonal to everything above; baseline runs take it too):
                                             Score with eval_ckpts.py --split_len L, which reports
                                             mazes with solutions shorter / longer than L apart.
 
+Positional scheme of the model (orthogonal to everything above; baseline runs take it too):
+  --pos_emb standard                        learned absolute positional embeddings (default; the jirpy model)
+  --pos_emb rope2d                          2D rotary embedding instead: no positional table, every attention
+                                            layer turns its queries and keys by the (row, col) of the maze cell
+                                            the token names (maze/core/model.py).  The model is told nothing
+                                            about where a token is in the sequence
+  --pos_emb rope2d-seq                      the same on half of each head's rotary pairs; the other half turn
+                                            with the token's index in the sequence (ordinary 1D RoPE)
+                                            Rotary runs are torch-only: no .zanj is written (TransformerLens has
+                                            no such model), so score them with maze/paper/curves/eval_ckpts.py.
+                                            The run tag and the model name get "-rope2d" / "-rope2dseq".
+                                            The token embedding, blocks and unembedding start from the same
+                                            numbers as the standard model with the same seed.
+  --rope_grid_base B / --rope_seq_base B    frequency bases of the row / column pairs (100) and of the
+                                            sequence-index pairs (10000)
+
 New flags (no effect on the maths):
   --compile / --no-compile      torch.compile the model (default on, falls back
                                 loudly to eager if compilation fails)
@@ -82,6 +98,7 @@ import maze.core.wandb_compat  # noqa: E402,F401  (must precede maze_transformer
 
 import contextlib
 import json
+import re
 from functools import partial
 from pathlib import Path
 
@@ -103,12 +120,13 @@ from maze.core.data import (
 )
 from maze.core.mazegen import generate_reproducible
 from maze.core.injection import INJECT_MODES, InjectionRuntime, MazeInjector
-from maze.core.model import injection_delta
+from maze.core.model import POS_TYPES, injection_delta, with_positional
 from maze.core.onion import LAYOUTS, OnionInjector
 from maze.core.graft import GraftInjector, code_dummy_data, default_start, make_code
 from maze.core.tl_bridge import ZanjExporter, save_torch_ckpt, tl_to_torch
 
 PRECISIONS = ("fp32-tf32", "bf16")
+POS_TAG = {"standard": "", "rope2d": "-rope2d", "rope2d-seq": "-rope2dseq"}   # --pos_emb -> run tag / model name suffix
 GRAFT_CODES = ("vertex", "degree", "ego", "manhattan", "compass", "compassdummy", "solpath", "solmem", "axdeg", "axdeg1h", "edge-oe")  # edge-oe = EdgeCode through GraftInjector (for origin_end timing)  # GraftInjector codes; edge / onion-* keep their legacy injectors
 
 
@@ -163,6 +181,9 @@ def main(
                                      # Use a dataset_base_path of its own: an existing pretok file is reused as it is.
     path_len_lt: int | None = None,  # train only on mazes whose solution path has fewer than this many cells (origin and
                                      # target included); None / 0 = every maze.  Same dataset file, fewer steps per epoch.
+    pos_emb: str = "standard",       # standard | rope2d | rope2d-seq: the model's positional scheme (module docstring)
+    rope_grid_base: float = 100.0,   # rotary only: frequency base of the row / column pairs
+    rope_seq_base: float = 10000.0,  # rope2d-seq only: frequency base of the sequence-index pairs
 ):
     assert inject in ("none", "fixed", "trainable")
     assert feature_mode == "complete", "fast pipeline implements complete mode"
@@ -171,6 +192,8 @@ def main(
         "injection variants need --inject fixed|trainable"
     )
     assert precision in PRECISIONS, f"unknown precision: {precision}"
+    assert pos_emb in POS_TYPES, f"unknown --pos_emb {pos_emb!r}; pick one of {POS_TYPES}"
+    rotary = pos_emb != "standard"
     assert inject_code == "edge" or inject_code.removeprefix("onion-") in LAYOUTS \
         or inject_code in GRAFT_CODES, f"unknown inject code: {inject_code}"
     if inject_code == "edge-oe":
@@ -204,15 +227,19 @@ def main(
         ("fast-baseline" + ("-dummy" if dummy_data else ""))
         if inject == "none"
         else f"fast-inj-{inject}-{variant}-L{inject_layer}-s{inject_scale}"
-    ) + (f"-plt{path_len_lt}" if path_len_lt else "") \
+    ) + (f"-plt{path_len_lt}" if path_len_lt else "") + POS_TAG[pos_emb] \
       + (str(tag_suffix) if tag_suffix not in (None, True, False) else "")  # fire: pass as --tag_suffix=-cont1
 
     dataset_cfg = MazeDatasetConfig(
         name=f"dfs-g{grid_n}", grid_n=grid_n, n_mazes=n_mazes,
         maze_ctor=LatticeMazeGenerators.gen_dfs, seed=seed,
     )
+    # The ConfigHolder always describes the "standard" architecture: it is what TransformerLens can build,
+    # and all it is needed for with a rotary model is the tokenizer and the initial weights.  The positional
+    # scheme the run really uses is in the model name, in pos_emb.json next to config_holder.json, in the
+    # wandb config and in every torch checkpoint's model_cfg.
     model_cfg = BaseGPTConfig(
-        name=f"jirpyish-d{d_model}-l{n_layers}", act_fn="gelu",
+        name=f"jirpyish-d{d_model}-l{n_layers}{POS_TAG[pos_emb]}", act_fn="gelu",
         d_model=d_model, d_head=d_head, n_layers=n_layers,
     )
     train_cfg = TrainConfig(
@@ -228,6 +255,10 @@ def main(
     tokenizer = cfg.tokenizer
     vocab = tokenizer.get_vocab()
     pad_id = vocab["<PADDING>"]
+    # which token id names which maze cell: the graft codes that track the solver need it, and so does a
+    # rotary model (its queries and keys are turned by the cell's row and column)
+    id_to_coord = {i: (int(m.group(1)), int(m.group(2))) for t, i in vocab.items()
+                   if (m := re.match(r"^\((\d+),(\d+)\)$", t))}
 
     # dataset: the raw zanj is only needed to (re)build the pretok cache
     pretok_path = Path(dataset_base_path) / f"pretok-{dataset_cfg.to_fname()}.pt"
@@ -287,6 +318,9 @@ def main(
     (output_dir / "checkpoints").mkdir(exist_ok=True)
     with open(output_dir / "config_holder.json", "w") as f:
         json.dump(cfg.serialize(), f, indent="\t")
+    pos_meta = dict(pos_emb=pos_emb, **(dict(rope_grid_base=rope_grid_base, rope_seq_base=rope_seq_base) if rotary else {}))
+    with open(output_dir / "pos_emb.json", "w") as f:
+        json.dump(pos_meta, f)
 
     inj_meta = dict(
         mode=inject, layer=inject_layer, feature_mode=feature_mode,
@@ -296,7 +330,7 @@ def main(
     )
     logger = WandbLogger.create(
         config={**cfg.serialize(), "injection": inj_meta,
-                "pipeline": "torch-native",
+                "pipeline": "torch-native", "positional": pos_meta,
                 "path_len_lt": path_len_lt, "n_train_mazes": len(train_idx),
                 "runtime": dict(precision=precision, compile=compile,
                                 padding_mode=padding_mode)},
@@ -309,6 +343,16 @@ def main(
     # is handed to the exporter so checkpointing needs no second construction.
     tl_init = cfg.create_model_zanj()
     model = tl_to_torch(tl_init, device=device).train()
+    if rotary:
+        # same token embedding / blocks / unembedding as the standard model of this seed; the positional
+        # table is dropped and the attention layers turn queries and keys instead (maze/core/model.py)
+        model = with_positional(model, pos_emb, id_to_coord,
+                                rope_grid_base=float(rope_grid_base), rope_seq_base=float(rope_seq_base)).train()
+        if save_zanj or zanj_final:
+            logger.progress(f"--pos_emb {pos_emb}: TransformerLens has no such model, so no .zanj is written "
+                            "(torch checkpoints only; score them with maze/paper/curves/eval_ckpts.py)")
+        save_zanj = zanj_final = False
+        tl_init = None
     exporter = ZanjExporter(cfg, tl=tl_init) if save_zanj else None
 
     injector, runtime = None, None
@@ -327,8 +371,6 @@ def main(
                 trainable=(inject == "trainable"), scale=inject_scale, seed=seed,
             ).to(device)
         else:
-            id_to_coord = {i: (int(m.group(1)), int(m.group(2))) for t, i in vocab.items()
-                           if (m := __import__("re").match(r"^\((\d+),(\d+)\)$", t))}
             cname = "edge" if inject_code in ("edge", "edge-oe") else inject_code
             code = make_code(cname, grid_n, start=inject_start, **({"id_to_coord": id_to_coord} if cname in ("ego", "manhattan", "compass", "compassdummy", "solpath", "solmem") else {}))
             injector = GraftInjector(
@@ -359,6 +401,10 @@ def main(
 
         src = Path(init_from)
         prev, _ = load_torch_ckpt(src / "model.final.pt", device=device)
+        assert prev.cfg.positional_embedding_type == pos_emb, (
+            f"--init_from {src} is a {prev.cfg.positional_embedding_type!r} model, this run is --pos_emb {pos_emb!r}: "
+            "a model cannot be continued with another positional scheme"
+        )
         model.load_state_dict(prev.state_dict())
         del prev
         if injector is not None:
@@ -393,7 +439,7 @@ def main(
     else:
         early_steps = {int(x) for x in str(ckpt_early).split(",") if str(x).strip() != ""}
     logger.summary(dict(
-        model_n_params=cfg.hooked_transformer_cfg.n_params, tag=tag,
+        model_n_params=cfg.hooked_transformer_cfg.n_params, tag=tag, pos_emb=pos_emb,
         n_batches=n_batches, ckpt_every=ckpt_every,
         precision=precision, compile_requested=fwd is not model,
     ))

@@ -40,6 +40,42 @@ attends to keys j <= i < len, which are all real, so the logits at every real
 position are bit-for-bit the same -- only the (ignored) padded rows differ.
 That is the fast path for training, where the loss mask
 `attn[:, :-1] & attn[:, 1:]` only ever touches real query rows.
+
+Rotary positions (`positional_embedding_type` "rope2d" / "rope2d-seq")
+---------------------------------------------------------------------
+Everything above describes the "standard" model, which is still the default and
+is unchanged.  The two rotary types REPLACE the learned absolute table: there is
+no `pos_embed`, nothing positional is added to the residual stream, and instead
+every attention layer rotates its queries and keys (never the values) before the
+dot product, RoPE style.  Each head's d_head dimensions are d_head / 2 pairs;
+pair i of a token is turned by the angle `coordinate * frequency_i`, so the
+score between a query and a key depends on the DIFFERENCE of their coordinates.
+
+  rope2d       the coordinate is the token's maze cell (row, col): the first half
+               of a head's pairs turn with the row, the second half with the
+               column.  Tokens that name no cell (<ADJLIST_START>, <-->, ;,
+               <PATH_START>, ...) are not turned at all, i.e. they sit at
+               (0, 0).  NOTHING tells the model where a token is in the
+               sequence, apart from what causal attention lets it work out.
+  rope2d-seq   the same, on half of a head's pairs (a quarter row, a quarter
+               column); the other half turn with the token's index in the
+               sequence, as in ordinary 1D RoPE.
+
+Frequencies: `base ** (-i / n)` for the n pairs of an axis, with
+`rope_grid_base` (100: grids are a handful of cells wide) for rows and columns
+and `rope_seq_base` (10000) for the sequence index.
+
+Which token names which cell comes from the tokenizer, not from the model, so it
+has to be handed over once (`set_token_coords`, or `with_positional`, which
+train.py uses); it is stored in the state dict (`tok_rc`), so a checkpoint
+carries it.  The forward pass refuses to run before it is set.
+
+TransformerLens has no such model (its "rotary" is 1D, over the sequence index),
+so a rotary MazeGPT cannot be converted to TL or saved as .zanj
+(`tl_bridge` raises), and the TL analysis stack does not apply to it.  Code that
+builds the forward pass by hand must use `resid_in()` and `rotary()` /
+`apply_rotary()` (see `maze/paper/curves/eval_ckpts.py::greedy_kv`); reading
+`model.pos_embed` on a rotary model raises.
 """
 
 from __future__ import annotations
@@ -53,6 +89,8 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 PADDING_MODES = ("exact", "right")
+POS_TYPES = ("standard", "rope2d", "rope2d-seq")   # learned absolute table | rotary, see the module docstring
+ROPE_TYPES = ("rope2d", "rope2d-seq")
 
 
 def _gelu_new(x: torch.Tensor) -> torch.Tensor:
@@ -96,17 +134,38 @@ class MazeGPTConfig:
     attn_scale: float = 4.0
     use_attn_scale: bool = True
     normalization_type: str = "LN"
-    positional_embedding_type: str = "standard"
+    positional_embedding_type: str = "standard"   # one of POS_TYPES
+    rope_grid_base: float = 100.0      # rotary types only: frequency base of the row / column pairs
+    rope_seq_base: float = 10000.0     # rope2d-seq only: frequency base of the sequence-index pairs
 
     def __post_init__(self):
         assert self.act_fn in ACT_FNS, f"unsupported act_fn: {self.act_fn}"
         assert self.normalization_type == "LN"
-        assert self.positional_embedding_type == "standard"
+        assert self.positional_embedding_type in POS_TYPES, (
+            f"unknown positional_embedding_type {self.positional_embedding_type!r}; pick one of {POS_TYPES}"
+        )
+        if self.uses_rope:
+            need = 2 if self.positional_embedding_type == "rope2d" else 4
+            assert self.d_head % 2 == 0 and self.d_head // 2 >= need, (
+                f"{self.positional_embedding_type} needs an even d_head of at least {2 * need}, got {self.d_head}"
+            )
+            assert self.rope_grid_base > 1.0 and self.rope_seq_base > 1.0
         assert self.d_model == self.n_heads * self.d_head, (
             "this model assumes d_model == n_heads * d_head (fused qkv/out proj "
             f"still works otherwise, but TL's W_O layout does not): "
             f"{self.d_model} != {self.n_heads} * {self.d_head}"
         )
+
+    @property
+    def uses_rope(self) -> bool:
+        return self.positional_embedding_type in ROPE_TYPES
+
+    def rope_pairs(self) -> tuple[int, int, int]:
+        """(row, column, sequence-index) pairs per head; they add up to d_head // 2."""
+        n = self.d_head // 2
+        n_seq = n // 2 if self.positional_embedding_type == "rope2d-seq" else 0
+        n_row = (n - n_seq) // 2
+        return n_row, n - n_seq - n_row, n_seq
 
     @classmethod
     def from_tl_cfg(cls, cfg) -> "MazeGPTConfig":
@@ -169,6 +228,34 @@ class MazeGPTConfig:
         return cls(**{k: v for k, v in d.items() if k in known})
 
 
+def rope_frequencies(cfg: MazeGPTConfig) -> torch.Tensor:
+    """[3, d_head // 2] float: entry [a, i] is the angle (radians) pair i of a head turns per unit of
+    axis a (0 row, 1 column, 2 sequence index); 0 where pair i does not belong to axis a.  So the angles
+    of a token at (row, col, index) are `[row, col, index] @ rope_frequencies`."""
+    n_row, n_col, n_seq = cfg.rope_pairs()
+    out = torch.zeros(3, n_row + n_col + n_seq)
+    lo = 0
+    for axis, (n, base) in enumerate(((n_row, cfg.rope_grid_base), (n_col, cfg.rope_grid_base),
+                                      (n_seq, cfg.rope_seq_base))):
+        if n:
+            out[axis, lo: lo + n] = float(base) ** (-torch.arange(n, dtype=torch.float32) / n)
+        lo += n
+    return out
+
+
+def apply_rotary(x: torch.Tensor, rot) -> torch.Tensor:
+    """Turn queries or keys.  x [B, H, T, d_head]; rot = (cos, sin), each [B, T, d_head // 2] (what
+    `MazeGPT.rotary` returns), or None = leave x alone (the "standard" model).  Pair i is
+    (x[..., 2i], x[..., 2i + 1]); every head is turned the same way."""
+    if rot is None:
+        return x
+    cos, sin = rot
+    cos = cos[:, None].to(x.dtype)
+    sin = sin[:, None].to(x.dtype)
+    a, b = x[..., 0::2], x[..., 1::2]
+    return torch.stack((a * cos - b * sin, a * sin + b * cos), dim=-1).flatten(-2)
+
+
 class MazeAttention(nn.Module):
     """Fused-QKV causal attention. `qkv.weight` rows are ordered
     (Q heads, K heads, V heads), head-major within each block, so the split into
@@ -184,12 +271,14 @@ class MazeAttention(nn.Module):
         self.qkv = nn.Linear(cfg.d_model, 3 * self.d_inner, bias=True)
         self.out = nn.Linear(self.d_inner, cfg.d_model, bias=True)
 
-    def forward(self, x, attn_mask, empty_rows):
+    def forward(self, x, attn_mask, empty_rows, rot=None):
         B, T, _ = x.shape
         q, k, v = self.qkv(x).split(self.d_inner, dim=-1)
         q = q.view(B, T, self.n_heads, self.d_head).transpose(1, 2)
         k = k.view(B, T, self.n_heads, self.d_head).transpose(1, 2)
         v = v.view(B, T, self.n_heads, self.d_head).transpose(1, 2)
+        if rot is not None:   # rotary positions: queries and keys, never values
+            q, k = apply_rotary(q, rot), apply_rotary(k, rot)
         y = F.scaled_dot_product_attention(
             q,
             k,
@@ -226,8 +315,8 @@ class MazeBlock(nn.Module):
         self.ln2 = nn.LayerNorm(cfg.d_model, eps=cfg.eps)
         self.mlp = MazeMLP(cfg)
 
-    def forward(self, resid, attn_mask, empty_rows):
-        resid = resid + self.attn(self.ln1(resid), attn_mask, empty_rows)
+    def forward(self, resid, attn_mask, empty_rows, rot=None):
+        resid = resid + self.attn(self.ln1(resid), attn_mask, empty_rows, rot)
         resid = resid + self.mlp(self.ln2(resid))
         return resid
 
@@ -237,10 +326,76 @@ class MazeGPT(nn.Module):
         super().__init__()
         self.cfg = cfg
         self.embed = nn.Embedding(cfg.d_vocab, cfg.d_model)
-        self.pos_embed = nn.Embedding(cfg.n_ctx, cfg.d_model)
+        if cfg.uses_rope:
+            # no positional table.  tok_rc: the (row, col) of the cell each token id names, (0, 0) for
+            # every other token; filled by set_token_coords and saved with the weights.
+            self.register_buffer("rope_freqs", rope_frequencies(cfg))
+            self.register_buffer("tok_rc", torch.zeros(cfg.d_vocab, 2))
+            self.register_buffer("tok_rc_set", torch.zeros((), dtype=torch.bool))
+            self._coords_ready = False     # python-side copy of tok_rc_set, so the forward pass reads no tensor
+        else:
+            self.pos_embed = nn.Embedding(cfg.n_ctx, cfg.d_model)
         self.blocks = nn.ModuleList([MazeBlock(cfg) for _ in range(cfg.n_layers)])
         self.ln_final = nn.LayerNorm(cfg.d_model, eps=cfg.eps)
         self.unembed = nn.Linear(cfg.d_model, cfg.d_vocab_out, bias=True)
+
+    def __getattr__(self, name):
+        if name == "pos_embed" and "pos_embed" not in self.__dict__.get("_modules", {}):
+            raise AttributeError(
+                f"this MazeGPT has positional_embedding_type={self.cfg.positional_embedding_type!r}: it has no "
+                "pos_embed table. Build the block input with model.resid_in(tokens, pos) and turn each layer's "
+                "queries and keys with apply_rotary(x, model.rotary(tokens, pos)) "
+                "(maze/paper/curves/eval_ckpts.py::greedy_kv shows how)."
+            )
+        return super().__getattr__(name)
+
+    # -- positions --------------------------------------------------------
+    @property
+    def uses_rope(self) -> bool:
+        return self.cfg.uses_rope
+
+    def set_token_coords(self, id_to_coord: dict[int, tuple[int, int]]) -> "MazeGPT":
+        """Tell a rotary model which token id names which maze cell: {token id: (row, col)}, as read off the
+        tokenizer's vocabulary ("(r,c)" tokens).  Ids the model has no embedding for are ignored (the HF
+        wrapper's vocabulary can carry one).  Needed once, before the first forward pass; saved with the weights."""
+        assert self.uses_rope, "only a rotary model has token coordinates"
+        rc = torch.zeros_like(self.tok_rc)
+        n = 0
+        for i, (r, c) in id_to_coord.items():
+            if 0 <= int(i) < rc.shape[0]:
+                rc[int(i), 0], rc[int(i), 1] = float(r), float(c)
+                n += 1
+        assert n > 0, "no coordinate token among the model's token ids"
+        self.tok_rc.copy_(rc)
+        self.tok_rc_set.fill_(True)
+        self._coords_ready = True
+        return self
+
+    def load_state_dict(self, *args, **kwargs):
+        out = super().load_state_dict(*args, **kwargs)
+        if self.uses_rope:
+            self._coords_ready = bool(self.tok_rc_set)   # a checkpoint carries its token coordinates
+        return out
+
+    def resid_in(self, tokens: torch.Tensor, pos: torch.Tensor) -> torch.Tensor:
+        """The input of block 0 for `tokens` at sequence indices `pos` (same shape as tokens, or
+        broadcastable to it): token embedding, plus the positional embedding in the "standard" model."""
+        x = self.embed(tokens)
+        return x if self.uses_rope else x + self.pos_embed(pos)
+
+    def rotary(self, tokens: torch.Tensor, pos: torch.Tensor):
+        """None for the "standard" model.  For a rotary one, (cos, sin) of every pair's angle for `tokens`
+        [B, T] at sequence indices `pos` ([T] or [B, T]): each [B, T, d_head // 2], float32.  Pass it to
+        `apply_rotary` together with a layer's queries / keys."""
+        if not self.uses_rope:
+            return None
+        assert self._coords_ready, (
+            "rotary model without token coordinates: call model.set_token_coords({token id: (row, col)}) first"
+        )
+        rc = self.tok_rc[tokens]                                              # [B, T, 2]
+        seq = pos.to(rc.dtype).expand(tokens.shape)[..., None]                # [B, T, 1]
+        ang = torch.cat((rc, seq), dim=-1) @ self.rope_freqs                  # [B, T, d_head // 2]
+        return ang.cos(), ang.sin()
 
     # -- weights ----------------------------------------------------------
     def init_weights_(self, seed: int | None = None) -> "MazeGPT":
@@ -267,13 +422,18 @@ class MazeGPT(nn.Module):
         return self.embed.weight.device
 
     # -- masks ------------------------------------------------------------
+    def _position_ids(self, tokens, attention_mask):
+        """Sequence index of every position: [T], or [B, T] with an attention mask
+        (TL: get_offset_position_ids -> cumsum(mask) - 1, negatives clamped to 0)."""
+        if attention_mask is None:
+            return torch.arange(tokens.shape[1], device=tokens.device)
+        return (attention_mask.cumsum(dim=1) - 1).clamp(min=0)
+
     def _positions(self, tokens, attention_mask):
         B, T = tokens.shape
+        ids = self._position_ids(tokens, attention_mask)
         if attention_mask is None:
-            pos = torch.arange(T, device=tokens.device)
-            return self.pos_embed(pos)[None].expand(B, T, -1)
-        # TL: get_offset_position_ids -> cumsum(mask) - 1, negatives clamped to 0
-        ids = (attention_mask.cumsum(dim=1) - 1).clamp(min=0)
+            return self.pos_embed(ids)[None].expand(B, T, -1)
         pe = self.pos_embed(ids)
         return torch.where(attention_mask.bool()[:, :, None], pe, torch.zeros_like(pe))
 
@@ -310,13 +470,19 @@ class MazeGPT(nn.Module):
         attn_mask, empty_rows = self._attn_masks(
             tokens, attention_mask, padding_mode
         )
-        resid = self.embed(tokens) + self._positions(tokens, attention_mask)
+        if self.uses_rope:
+            # positions enter through the attention layers only (module docstring)
+            resid = self.embed(tokens)
+            rot = self.rotary(tokens, self._position_ids(tokens, attention_mask))
+        else:
+            resid = self.embed(tokens) + self._positions(tokens, attention_mask)
+            rot = None
 
         n_blocks = len(self.blocks) if stop_at_layer is None else stop_at_layer
         for i, block in enumerate(self.blocks[:n_blocks]):
             if inject_delta is not None and i == inject_layer:
                 resid = resid + inject_delta.to(resid.dtype)
-            resid = block(resid, attn_mask, empty_rows)
+            resid = block(resid, attn_mask, empty_rows, rot)
 
         if stop_at_layer is not None:
             return resid
@@ -335,6 +501,36 @@ class MazeGPT(nn.Module):
         if return_type == "both":
             return logits, loss
         raise ValueError(f"unknown return_type: {return_type}")
+
+
+def with_positional(model: MazeGPT, positional_embedding_type: str,
+                    id_to_coord: dict[int, tuple[int, int]] | None = None, **rope_kw) -> MazeGPT:
+    """A copy of `model` with another positional scheme and every other weight the same.
+
+    train.py builds the usual "standard" model first (so the token embedding, the blocks and the unembedding
+    start from the same numbers as a baseline with the same seed) and passes it through here.  Going to a
+    rotary type drops the positional table and needs `id_to_coord` ({token id: (row, col)}); going back to
+    "standard" is refused, since there is no table to restore.  rope_kw: rope_grid_base / rope_seq_base."""
+    assert positional_embedding_type in POS_TYPES, positional_embedding_type
+    if positional_embedding_type == model.cfg.positional_embedding_type and not rope_kw:
+        return model
+    assert positional_embedding_type in ROPE_TYPES, "cannot give a rotary model a learned positional table"
+    cfg = MazeGPTConfig.from_dict({**model.cfg.to_dict(), **rope_kw,
+                                   "positional_embedding_type": positional_embedding_type})
+    out = MazeGPT(cfg)
+    sd = {k: v for k, v in model.state_dict().items()
+          if not k.startswith(("pos_embed.", "rope_freqs", "tok_rc"))}
+    missing, unexpected = out.load_state_dict(sd, strict=False)
+    assert not unexpected and set(missing) <= {"rope_freqs", "tok_rc", "tok_rc_set"}, (missing, unexpected)
+    out.to(model.device)
+    if id_to_coord is None and model.uses_rope and bool(model.tok_rc_set):
+        out.tok_rc.copy_(model.tok_rc)
+        out.tok_rc_set.fill_(True)
+        out._coords_ready = True
+    else:
+        assert id_to_coord, "a rotary model needs id_to_coord: {token id: (row, col)}"
+        out.set_token_coords(id_to_coord)
+    return out.train(model.training)
 
 
 def lm_cross_entropy_loss(

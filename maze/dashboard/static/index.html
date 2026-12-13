@@ -105,6 +105,15 @@
           <label class="field wide"><span>Train only on solutions shorter than (cells) <em>0 = train on every maze</em></span><input id="path_len" type="number" min="0" max="400" step="1" value="0"></label>
         </div>
         <p class="hint small" id="path-len-hint">Length generalisation: with a number L here (for example 12 on a 6×6 grid), every run of these settings, the baseline included, trains only on mazes whose solution path has fewer than L cells, counting the origin and the target. Its checkpoints are then scored separately on held-out mazes with solutions shorter than L and longer than L. With <code>solpath</code> the model never sees the rotated vectors of steps L−1 and up in training, so the longer mazes show whether it learned the rotation or one answer per step.</p>
+        <div class="fields">
+          <label class="field wide"><span>Positional embedding <em>of every run of these settings, the baseline included</em></span>
+            <select id="pos">
+              <option value="standard">Learned absolute positions (standard)</option>
+              <option value="rope2d">2D RoPE: rotate by the token's maze cell (row, column)</option>
+              <option value="rope2d-seq">2D RoPE + sequence index: half the pairs by cell, half by position in the sequence</option>
+            </select></label>
+        </div>
+        <p class="hint small" id="pos-hint">With 2D RoPE the model has no positional table: every attention layer turns its queries and keys by the row and column of the maze cell a token names, so attention depends on how far apart two cells are on the grid. Tokens that name no cell are not turned. Plain 2D RoPE tells the model nothing about the order of the tokens; the second variant adds the token's index in the sequence on half of each head's pairs. Run ids get <code>-rope2d</code> or <code>-rope2dseq</code>, and a grafted run is compared with the ungrafted baseline of the same kind. These runs keep torch checkpoints only (no <code>.zanj</code>).</p>
         <label class="check"><input id="baseline" type="checkbox" checked> <span>Also train the ungrafted baseline for these settings <em id="baseline-status"></em></span></label>
         <p class="hint small" id="steps-hint"></p>
       </div>

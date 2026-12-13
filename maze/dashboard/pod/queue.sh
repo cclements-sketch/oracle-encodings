@@ -1,7 +1,7 @@
 #!/bin/bash
 # POD-SIDE queue runner for the dashboard: pops one line at a time from /workspace/dash/queue.txt and hands
 # it to worker.sh, until the queue is empty.  Each line is worker.sh's arguments, space separated
-# (nine, plus the optional path length of the length-generalisation experiment).
+# (nine, plus the optional path length of the length-generalisation experiment and the optional positional embedding).
 # The dashboard starts this in the tmux session `dash` and appends lines under the same lock (queue.lock).
 # When the queue is empty it calls finish.sh, which may upload the results and shut the pod down.
 ROOT=/workspace/dash; Q=$ROOT/queue.txt; HERE="$(cd "$(dirname "$0")" && pwd)"

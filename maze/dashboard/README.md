@@ -45,6 +45,33 @@ extra setting. The compass graft never touches the adjacency list, so the graft 
 give the same graft (it is silent until the target token under either). Its chart still compares
 against the ordinary baseline, which reads the full prompt.
 
+**Positional embedding (2D RoPE base model).** *Positional embedding* in the settings picks the model every
+run of those settings is built with, the baseline included (`train.py --pos_emb`):
+
+- *Learned absolute positions* (`standard`, the default): the jirpy model, a learned table added to the token
+  embedding. Run ids are what they always were.
+- *2D RoPE* (`rope2d`): no positional table. Every attention layer turns its queries and keys by the row and
+  column of the maze cell the token names, so an attention score depends on how far apart two cells are on the
+  grid (half of each head's pairs follow the row, half the column). Tokens that name no cell
+  (`<ADJLIST_START>`, `<-->`, `;`, `<PATH_START>`, …) are not turned. The model is told nothing about the order
+  of the tokens; what it knows of it, it has to work out from causal attention.
+- *2D RoPE + sequence index* (`rope2d-seq`): the same on half of each head's pairs (a quarter row, a quarter
+  column); the other half turn with the token's index in the sequence, as in ordinary 1D RoPE.
+
+Run ids get `-rope2d` / `-rope2dseq` before the code (`g6-s0-n2000000-e1-rope2d-manhattan-fixed-ae`,
+`g6-s0-n2000000-e1-rope2d-base`), after `-L<L>` when there is one. These runs are a setup of their own on the
+Results tab: a grafted rotary model is drawn against the ungrafted rotary baseline, never against a standard
+one, and the "already run" marks on the Select tab are per positional embedding. The token embedding, the
+blocks and the unembedding start from the same numbers as the standard model with the same seed; the graft is
+added to the residual stream exactly as before. Details and the frequencies are in `maze/core/model.py`;
+`maze/core/tests/test_rope.py` runs on the pod before every rotary run.
+
+What does not carry over: TransformerLens has no such model, so a rotary run writes torch checkpoints only (no
+`model.final.zanj`; `train.log` says so) and the TransformerLens analysis scripts do not apply to it. Scoring is
+unaffected: `eval_ckpts.py` reads the scheme from the checkpoint. Scripts elsewhere in `maze/` that build the
+forward pass by hand read `model.pos_embed`, which a rotary model does not have; they stop with an error that
+says what to use instead.
+
 **Length generalisation (does `solpath` learn the rotation?).** *Train only on solutions shorter than* in
 the settings takes a number L (0 = off; 12 is a reasonable start on a 6×6 grid, where roughly 55% of the
 mazes have a shorter solution and 40% a longer one). Every run queued with it, the baseline included,

@@ -45,6 +45,11 @@ tied each vector to a step number or a position does not.
 --out_name NAME writes <run>/eval/NAME.json and NAME_per_maze.npz instead of metrics.json
 and per_maze.npz, to add this to a run that was scored before without losing its rows.
 
+Positional scheme: read from each checkpoint (model_cfg.positional_embedding_type), nothing to pass.
+A rotary model (train.py --pos_emb rope2d | rope2d-seq) is scored the same way; the KV-cache decoder
+turns each layer's queries and keys by the token's maze cell (and sequence index) and caches the
+turned keys.  metrics.json records the scheme as "pos_emb".
+
   python maze/paper/curves/eval_ckpts.py --run_dir <run> --grid_n 6
 Outputs <run>/eval/metrics.json (list of rows) and <run>/eval/per_maze.npz.
 """
@@ -72,6 +77,7 @@ from maze_transformer.training.config import ConfigHolder
 
 from maze.core.data import PretokDataset, pretokenize
 from maze.core.graft import as_graft, load_injector
+from maze.core.model import apply_rotary
 from maze.core.tl_bridge import load_torch_ckpt
 
 
@@ -459,14 +465,18 @@ def greedy_kv(model, injector, layer, prompt, conn, end_pos, max_new, path_end_i
     """Greedy decoding with a KV cache. `prompt` is [B, P] with NO padding (every
     row the same length, true for spanning-tree mazes of one grid size). Mirrors
     MazeGPT.forward(padding_mode="right") block by block. Returns [B, max_new]
-    generated ids (pad after <PATH_END>)."""
+    generated ids (pad after <PATH_END>).
+    Rotary models (model.uses_rope): nothing positional is added to the residual; each
+    layer's queries and keys are turned by the token's own angles (model.rotary), and the
+    cache holds the keys already turned, so a cached key never has to be touched again."""
     import torch.nn.functional as F
     dev = prompt.device
     B, P = prompt.shape
     H, dh = model.cfg.n_heads, model.cfg.d_head
     g = as_graft(injector)
     pos = torch.arange(P + max_new, device=dev)
-    resid = model.embed(prompt) + model.pos_embed(pos[:P])[None]
+    resid = model.resid_in(prompt, pos[:P])
+    rot = model.rotary(prompt, pos[:P])      # None for a "standard" model
     if g is not None:
         # the code decides what each position gets (static: rows(conn) from end_pos on;
         # dynamic: frame-dependent); the KV loop then extends it one token at a time
@@ -483,6 +493,7 @@ def greedy_kv(model, injector, layer, prompt, conn, end_pos, max_new, path_end_i
         q = q.view(B, P, H, dh).transpose(1, 2)
         k = k.view(B, P, H, dh).transpose(1, 2)
         v = v.view(B, P, H, dh).transpose(1, 2)
+        q, k = apply_rotary(q, rot), apply_rotary(k, rot)
         y = F.scaled_dot_product_attention(q, k, v, is_causal=True, scale=blk.attn.scale)
         resid = resid + blk.attn.out(y.transpose(1, 2).reshape(B, P, -1))
         resid = resid + blk.mlp(blk.ln2(resid))
@@ -498,7 +509,8 @@ def greedy_kv(model, injector, layer, prompt, conn, end_pos, max_new, path_end_i
         if bool(done.all()) or step == max_new - 1:
             break
         t = P + step
-        resid = model.embed(cur) + model.pos_embed(pos[t])[None]
+        resid = model.resid_in(cur, pos[t])
+        rot = model.rotary(cur[:, None], pos[t])    # angles of the new token: [B, 1, d_head // 2] each
         if g is not None:
             feat, state = g.code.step(state, cur)   # t >= P > end_pos: always active for static codes
             delta_row = g.delta(feat).to(resid.dtype)
@@ -508,9 +520,10 @@ def greedy_kv(model, injector, layer, prompt, conn, end_pos, max_new, path_end_i
             x = blk.ln1(resid)
             q, k, v = blk.attn.qkv(x).split(blk.attn.d_inner, dim=-1)
             K, V = caches[i]
-            K[:, :, t] = k.view(B, H, dh)
+            q = apply_rotary(q.view(B, H, 1, dh), rot)
+            K[:, :, t] = apply_rotary(k.view(B, H, 1, dh), rot)[:, :, 0]
             V[:, :, t] = v.view(B, H, dh)
-            y = F.scaled_dot_product_attention(q.view(B, H, 1, dh), K[:, :, : t + 1], V[:, :, : t + 1],
+            y = F.scaled_dot_product_attention(q, K[:, :, : t + 1], V[:, :, : t + 1],
                                                scale=blk.attn.scale)
             resid = resid + blk.attn.out(y.reshape(B, -1))
             resid = resid + blk.mlp(blk.ln2(resid))
@@ -570,6 +583,7 @@ def main(run_dir: str, grid_n: int, eval_dir: str = "/workspace/evalsets", n_maz
     offsets = sorted({s for s in as_ints(shift_offsets) if 0 < s <= grid_n * grid_n})
     max_seen = split_len - 2 if split_len else grid_n * grid_n - 1      # last solution step the model trained on
     rows, per_maze = [], {}
+    pos_emb = None      # the positional scheme of the checkpoints scored (one per run)
     injected = (run / "injector.final.pt").exists() or any(p.exists() for _, _, p in jobs)
     world_list = ["true", "phantom"] if injected else ["true"]
     if worlds != "auto":
@@ -579,6 +593,10 @@ def main(run_dir: str, grid_n: int, eval_dir: str = "/workspace/evalsets", n_maz
     t0 = time.time()
     for it, mp, ip in jobs:
         model, injector = load_ckpt(mp, ip, device)
+        if pos_emb is None:
+            pos_emb = model.cfg.positional_embedding_type
+            print(f"positional scheme: {pos_emb}", flush=True)
+        assert model.cfg.positional_embedding_type == pos_emb, f"{mp.name}: checkpoints of one run with different positional schemes"
         sc = Scorer(model, injector, device)
         for world in world_list:
             tf, n_pos, tf_steps = score_tf(sc, es, world, batch, by_step=True)
@@ -623,7 +641,7 @@ def main(run_dir: str, grid_n: int, eval_dir: str = "/workspace/evalsets", n_maz
                     print(f"  iter {it:>5} {r['world']:8s} sp {r['p_sp']:.4f} solved {r['solved']:.3f} | steps all seen in training "
                           f"({r['n_seen']} mazes): solved {r['solved_seen']:.3f} vs {r['solved_seen_unshifted']:.3f} unshifted, "
                           f"sp {r['p_sp_seen']:.4f} vs {r['p_sp_seen_unshifted']:.4f}", flush=True)
-        json.dump(dict(run=run.name, grid_n=grid_n, n_mazes=n_mazes, eval_seed=seed,
+        json.dump(dict(run=run.name, grid_n=grid_n, n_mazes=n_mazes, eval_seed=seed, pos_emb=pos_emb,
                        n_walls=n_walls, n_doors=n_doors, split_len=split_len, shift_offsets=offsets, rows=rows), open(out_dir / f"{out_name}.json", "w"), indent=1)
         del model, injector, sc
     np.savez_compressed(out_dir / f"{npz_name}.npz", columns=np.array(["p_sp", "p_valid", "solved", "reached", "clean"]), path_len=path_len, **per_maze)

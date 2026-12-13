@@ -9,6 +9,11 @@ const STATE_LABEL = {
   evaluating: "Scoring checkpoints", done: "Done",
 };
 const START_LABEL = { ae: "<ADJLIST_END>", oe: "<ORIGIN_END>", as: "<ADJLIST_START>" };
+// The model's positional embedding (train.py --pos_emb), as server.py names it: what a run id carries for it
+// (nothing for the standard model) and how the page calls it.
+const POS_SHORT = { standard: "", rope2d: "rope2d", "rope2d-seq": "rope2dseq" };
+const POS_LABEL = { standard: "learned absolute positions", rope2d: "2D RoPE (row, column)", "rope2d-seq": "2D RoPE + sequence index" };
+const posNote = (pos) => (pos && pos !== "standard" ? `, ${POS_LABEL[pos] || pos}` : "");
 
 let codes = [];        // experiments found in maze/core/codes_*.py
 let jobs = {};         // id -> job view from the server
@@ -242,7 +247,7 @@ function renderTask(t) {
 
 // ------------------------------------------------------------------------------------- select tab
 // Which experiments are ticked, and the settings, are remembered in this browser between visits.
-const SETTING_IDS = ["grid", "seed", "epochs", "n_mazes", "ckpt_every", "mode", "path_len"];
+const SETTING_IDS = ["grid", "seed", "epochs", "n_mazes", "ckpt_every", "mode", "path_len", "pos"];
 let picked = new Set();
 let starts = {};       // code name -> "Graft starts at" choice made in its row (ae | oe | as)
 function remember() {
@@ -273,11 +278,13 @@ function settings() {
     n_mazes: +$("n_mazes").value, ckpt_every: +$("ckpt_every").value,
     mode: $("mode").value, baseline: $("baseline").checked,
     path_len: Math.max(0, Math.floor(+$("path_len").value || 0)),    // L of the length-generalisation experiment; 0 = off
+    pos: POS_SHORT[$("pos").value] === undefined ? "standard" : $("pos").value,   // positional embedding of every run
     starts: Object.fromEntries(codes.map((c) => [c.name, startOf(c.name)])),
   };
 }
 // run ids, as server.py builds them
-const groupOf = (s) => `g${s.grid}-s${s.seed}-n${s.n_mazes}-e${s.epochs}` + (s.path_len ? `-L${s.path_len}` : "");
+const groupOf = (s) => `g${s.grid}-s${s.seed}-n${s.n_mazes}-e${s.epochs}` + (s.path_len ? `-L${s.path_len}` : "")
+  + (POS_SHORT[s.pos] ? `-${POS_SHORT[s.pos]}` : "");
 const shortOnly = (L) => (L ? `, solutions shorter than ${L} cells` : "");
 const runId = (s, code) => code === "base" ? `${groupOf(s)}-base` : `${groupOf(s)}-${code}-${s.mode}-${s.starts[code]}`;
 // a run known only from this computer's saved results counts if it finished; anything else there is stale
@@ -329,8 +336,8 @@ function renderSelect() {
   $("baseline-status").textContent = kindOf(base) === "none" ? "not trained yet"
     : willSkip(base) ? `already ${kindOf(base) === "done" ? "trained" : "under way"}, will be reused` : "will be retrained";
   const rows = [];
-  if (s.baseline) rows.push({ what: "Ungrafted baseline" + shortOnly(s.path_len), j: base });
-  for (const name of s.codes) rows.push({ what: `${name}, ${s.mode}, from ${START_LABEL[s.starts[name]]}` + shortOnly(s.path_len), j: jobs[runId(s, name)] });
+  if (s.baseline) rows.push({ what: "Ungrafted baseline" + shortOnly(s.path_len) + posNote(s.pos), j: base });
+  for (const name of s.codes) rows.push({ what: `${name}, ${s.mode}, from ${START_LABEL[s.starts[name]]}` + shortOnly(s.path_len) + posNote(s.pos), j: jobs[runId(s, name)] });
   const plan = $("plan");
   plan.replaceChildren();
   let toRun = 0;
@@ -346,7 +353,9 @@ function renderSelect() {
   const nReady = readyPods().length;
   $("steps-hint").textContent = (s.path_len
     ? `At most ${num(perEpoch * s.epochs)} training steps per run (batch size 256), and in fact fewer: only the mazes with a solution shorter than ${s.path_len} cells are trained on (the run's train.log says how many). Raise Training mazes or Epochs to make up for it. `
-    : `${num(perEpoch * s.epochs)} training steps per run (batch size 256). `) + (nReady > 1
+    : `${num(perEpoch * s.epochs)} training steps per run (batch size 256). `)
+    + (s.pos !== "standard" ? `Every run uses ${POS_LABEL[s.pos]} instead of learned absolute positions, the baseline included; these runs have run ids and a baseline of their own. ` : "")
+    + (nReady > 1
     ? `The runs are spread over the ${nReady} pods that are set up: one run per pod, a second one only when there are more runs than pods. A pod trains its runs one after another.`
     : "Runs train one after another.");
   $("btn-launch").textContent = toRun ? `Run ${toRun} on pod` : "Run selected on pod";
@@ -497,7 +506,7 @@ function renderJobs() {
       el("td", { text: j.pod === undefined ? "" : podLabel(j.pod) }),
       el("td", { text: j.id }),
       el("td", { text: describe(j) }),
-      el("td", { text: `${j.grid}×${j.grid} grid, seed ${j.seed}, ${num(j.n_mazes)} mazes, ${j.epochs} epoch${j.epochs === 1 ? "" : "s"}` + shortOnly(j.path_len) }),
+      el("td", { text: `${j.grid}×${j.grid} grid, seed ${j.seed}, ${num(j.n_mazes)} mazes, ${j.epochs} epoch${j.epochs === 1 ? "" : "s"}` + shortOnly(j.path_len) + posNote(j.pos) }),
       el("td", {}, el("span", { class: "state " + k, text: label })),
       el("td", { text: progress })));
   }
@@ -555,9 +564,12 @@ async function sync(quiet = true) {
 
 // ------------------------------------------------------------------------------------- results tab
 function groupLabel(g) {
-  const m = g.match(/^g(\d+)-s(\d+)-n(\d+)-e(\d+)(?:-L(\d+))?$/);
+  const m = g.match(/^g(\d+)-s(\d+)-n(\d+)-e(\d+)(?:-L(\d+))?(?:-(rope2d|rope2dseq))?$/);
+  if (!m) return g;
+  const pos = Object.keys(POS_SHORT).find((k) => POS_SHORT[k] === (m[6] || ""));
   return `${m[1]}×${m[1]} grid · seed ${m[2]} · ${num(m[3])} mazes · ${m[4]} epoch${m[4] === "1" ? "" : "s"}`
-    + (m[5] ? ` · trained on solutions shorter than ${m[5]} cells` : "");
+    + (m[5] ? ` · trained on solutions shorter than ${m[5]} cells` : "")
+    + (m[6] ? ` · ${POS_LABEL[pos]}` : "");
 }
 function renderResults() {
   const grafted = Object.values(jobs).filter((j) => j.code !== "base");
@@ -593,11 +605,14 @@ function pendingText(who, j) {
   return `${who}: ${label}${j.progress ? " (" + j.progress + ")" : ""}.`;
 }
 
+// what a chart's subtitle says about the model when it is not the standard one (both curves are that model)
+const posVariant = (job) => (job.pos && job.pos !== "standard" ? ` · both models: ${POS_LABEL[job.pos] || job.pos}` : "");
+
 function chartCard(job, base) {
   if (job.path_len) return lengthCard(job, base);
   const card = el("figure", { class: "card chart" });
   const head = el("header", {}, el("h3", { text: job.code }),
-    el("span", { class: "variant", text: `${job.mode} directions · graft from ${START_LABEL[job.start]}` }));
+    el("span", { class: "variant", text: `${job.mode} directions · graft from ${START_LABEL[job.start]}` + posVariant(job) }));
   const nEval = job.n_eval_mazes || (base && base.n_eval_mazes);
   card.append(head, el("p", { class: "sub", text:
     `Solve rate during training${nEval ? ` · share of ${num(nEval)} held-out mazes solved by greedy rollout` : ""}` }));
@@ -653,7 +668,7 @@ function lengthCard(job, base) {
   const L = job.path_len;
   const card = el("figure", { class: "card chart" });
   card.append(el("header", {}, el("h3", { text: job.code }), el("span", { class: "variant",
-    text: `${job.mode} directions · graft from ${START_LABEL[job.start]} · trained on solutions shorter than ${L} cells` })));
+    text: `${job.mode} directions · graft from ${START_LABEL[job.start]} · trained on solutions shorter than ${L} cells` + posVariant(job) })));
   const both = (grafted, ungrafted) => [
     { key: "grafted", label: "Grafted", pts: grafted }, { key: "ungrafted", label: "Ungrafted", pts: ungrafted }];
   const legend = el("div", { class: "legend" });

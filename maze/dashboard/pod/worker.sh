@@ -1,6 +1,6 @@
 #!/bin/bash
 # POD-SIDE worker for the dashboard (maze/dashboard): train ONE model, then score its checkpoints.
-#   bash /workspace/maze/dashboard/pod/worker.sh <id> <grid> <seed> <code> <mode> <start> <epochs> <n_mazes> <ckpt_every> [<path_len>]
+#   bash /workspace/maze/dashboard/pod/worker.sh <id> <grid> <seed> <code> <mode> <start> <epochs> <n_mazes> <ckpt_every> [<path_len> [<pos>]]
 #     code   a graft code registered in maze/core/codes_*.py, or "base" (no graft)
 #     mode   fixed | trainable | none        start  ae (<ADJLIST_END>) | oe (<ORIGIN_END>) | as (<ADJLIST_START>)
 #     start as is the only rule of the solpath and solmem codes and no other code has it; the dashboard picks it for them by itself
@@ -9,6 +9,10 @@
 #     path_len   optional, 0 or missing = off.  L > 0 is the length-generalisation experiment: train only on mazes whose
 #                solution path has fewer than L cells (train.py --path_len_lt L), and score the checkpoints on held-out
 #                mazes with shorter and with longer solutions separately (eval_ckpts.py --split_len L).  Run ids carry -L<L>.
+#     pos        optional, missing = standard.  The model's positional embedding (train.py --pos_emb): standard (learned
+#                absolute table) | rope2d | rope2d-seq (2D rotary, maze/core/model.py).  Run ids carry -rope2d / -rope2dseq.
+#                A rotary run writes torch checkpoints only (no .zanj: train.py skips it and says so in train.log);
+#                eval_ckpts.py reads the scheme from the checkpoint, so scoring needs no flag.
 # Scoring always asks for the rotation offset test (eval_ckpts.py --shift_offsets 1,2,4,8); only solpath runs have
 # a rotation to offset, every other run ignores it.
 # Same trainer flags and the same wandb watchdog as maze/paper/codes/worker.sh, but only the solve-rate
@@ -18,8 +22,9 @@
 # from the same settings; it lives in /workspace/data/reproducible, apart from datasets built the old way.
 # Its fingerprint goes to runs/<id>/dataset.sha256, which the dashboard compares across pods.
 cd /workspace; export PYTHONUNBUFFERED=1
-id=$1; g=$2; s=$3; code=$4; m=$5; st=$6; E=$7; N=$8; CK=$9; L=${10:-0}
+id=$1; g=$2; s=$3; code=$4; m=$5; st=$6; E=$7; N=$8; CK=$9; L=${10:-0}; P=${11:-standard}
 case "$L" in ''|*[!0-9]*) L=0;; esac
+case "$P" in rope2d|rope2d-seq) ;; *) P=standard;; esac
 ROOT=/workspace/dash; JOB=$ROOT/runs/$id; ST=$ROOT/STATUS
 mkdir -p "$JOB" /workspace/data/reproducible /workspace/evalsets
 [ -f "$JOB/DONE" ] && { echo "[$(date +%H:%M:%S)] $id already done, skipped" >> $ST; exit 0; }
@@ -38,9 +43,11 @@ TRAIN_FLAGS="--dataset_base_path /workspace/data/reproducible --gen_reproducible
 
 LEN_TRAIN=""; LEN_EVAL=""; LEN_TEST=""
 [ "$L" -gt 0 ] && { LEN_TRAIN="--path_len_lt $L"; LEN_EVAL="--split_len $L"; LEN_TEST=test_pathlen; }
+POS_TRAIN=""; POS_TEST=""
+[ "$P" != standard ] && { POS_TRAIN="--pos_emb $P"; POS_TEST=test_rope; }
 
-state "testing"; say "start (g$g s$s $code $m $st e$E n$N$([ "$L" -gt 0 ] && echo " paths<$L"))"
-for t in test_graft_start test_${code%1h} $LEN_TEST; do    # this job's code test, as in paper/codes/worker.sh
+state "testing"; say "start (g$g s$s $code $m $st e$E n$N$([ "$L" -gt 0 ] && echo " paths<$L")$([ "$P" != standard ] && echo " $P"))"
+for t in test_graft_start test_${code%1h} $LEN_TEST $POS_TEST; do    # this job's code test, as in paper/codes/worker.sh
   [ -f maze/core/tests/$t.py ] || continue
   python -u maze/core/tests/$t.py > "$JOB/$t.log" 2>&1 || fail "$t FAILED"
 done
@@ -52,7 +59,7 @@ sed -n 's/^dataset sha256: \([0-9a-f]\{64\}\)$/\1/p' "$JOB/pretok.log" | tail -1
 state "training"; say "dataset ready; training"
 LOG=$JOB/train.log; base=$JOB/run
 rm -rf "$base"      # a half-finished earlier attempt would confuse the run-dir lookup below
-python -u maze/core/train.py --inject $m --inject_code $tcode --inject_start $START --base_path $base --epochs $E $LEN_TRAIN $TRAIN_FLAGS > $LOG 2>&1 &
+python -u maze/core/train.py --inject $m --inject_code $tcode --inject_start $START --base_path $base --epochs $E $LEN_TRAIN $POS_TRAIN $TRAIN_FLAGS > $LOG 2>&1 &
 pid=$!
 finddir() { RUN=$(ls -d $base/fast-inj-$m-*/ $base/fast-baseline*/ 2>/dev/null | head -1); RUN=${RUN%/}; }
 # watchdog: wandb shutdown sometimes hangs train.py after "done" (final checkpoints already written) -> kill it and carry on

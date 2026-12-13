@@ -98,6 +98,7 @@ main { max-width: 1240px; margin: 0 auto; padding: 24px; }
 .field.narrow { flex: 0 1 96px; }
 .field.wide { flex: 1 1 100%; margin-bottom: 12px; }
 .fields .field.wide { margin-bottom: 0; }
+.hint + .fields { margin-top: 12px; }   /* a field row that follows another field's hint */
 input[type="text"], input[type="number"], input[type="password"], select {
   font: inherit; font-weight: 400; color: var(--text); background: var(--surface);
   border: 1px solid var(--border); border-radius: 6px; padding: 7px 9px; width: 100%; min-width: 0;
