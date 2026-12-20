@@ -14,7 +14,7 @@ from model import Block  # noqa: E402
 
 
 class TwoGraftGPT(nn.Module):
-    def __init__(self, vocab, d, n_layer, n_head, oracle_values=0, rot_table=None, rot_scale=1.0,
+    def __init__(self, vocab, d, n_layer, n_head, oracle_values=0, rot_theta=None, rot_scale=1.0,
                  dir_seed=0, max_rel=32):
         super().__init__()
         self.wte = nn.Embedding(vocab, d)
@@ -23,15 +23,23 @@ class TwoGraftGPT(nn.Module):
         self.ln_f = nn.LayerNorm(d)
         self.head = nn.Linear(d, vocab, bias=False)
         self.apply(self._init)
-        if rot_table is not None:
-            f = rot_table.shape[1]
+        if rot_theta is not None:
+            f = 2 * len(rot_theta)
             assert d >= f
             q, _ = torch.linalg.qr(torch.randn(d, f, generator=torch.Generator().manual_seed(dir_seed)))
-            # vec[q] = the vector injected for step q (norm rot_scale); row max_step = 0 for unmarked tokens
-            vec = torch.as_tensor(rot_table) @ q.t() * rot_scale
-            self.register_buffer("rot_vec", torch.cat([vec, torch.zeros(1, d)]))
+            self.register_buffer("rot_dirs", q.t().contiguous())          # [2m, d], orthonormal rows
+            self.register_buffer("rot_theta", torch.as_tensor(rot_theta, dtype=torch.float64))
+            self.rot_scale = rot_scale
         else:
-            self.rot_vec = None
+            self.rot_dirs = None
+
+    def rot_vectors(self, steps):
+        """steps [B, T] long, -1 for unmarked tokens -> [B, T, d]: R^step v (norm rot_scale), 0 where unmarked.
+        Angles are formed in float64, so steps in the millions keep their phase."""
+        with torch.autocast(steps.device.type, enabled=False):
+            ang = steps.clamp(min=0).double()[..., None] * self.rot_theta
+            feats = torch.cat([ang.cos(), ang.sin()], dim=-1).float() / (len(self.rot_theta) ** 0.5)
+            return (feats @ self.rot_dirs) * self.rot_scale * (steps >= 0)[..., None]
 
     def _init(self, m):
         if isinstance(m, (nn.Linear, nn.Embedding)):
@@ -41,12 +49,12 @@ class TwoGraftGPT(nn.Module):
 
     def forward(self, x, oracle=None, oracle_mask=None, steps=None):
         """oracle [B, T] long + oracle_mask [T] float (1 where the oracle is written);
-        steps [B, T] long: rotation step of each token, rot_vec's last row for unmarked tokens."""
+        steps [B, T] long: rotation step of each token, -1 for unmarked tokens."""
         h = self.wte(x)
         if oracle is not None:
             h = h + self.wo(oracle) * oracle_mask[None, :, None]
         if steps is not None:
-            h = h + self.rot_vec[steps].to(h.dtype)
+            h = h + self.rot_vectors(steps).to(h.dtype)
         for blk in self.blocks:
             h = blk(h)
         return self.head(self.ln_f(h))

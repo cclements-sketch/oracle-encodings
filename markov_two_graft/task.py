@@ -22,7 +22,13 @@ Graft 1, `oracle`: a learned embedding of c_j, added at the input position that 
 Graft 2, `rot`: a fixed vector added at each marked position.  Position p_j gets R^(s+j) v:
     v is a fixed direction, R a fixed rotation (codes_solpath.py's RoPE-like scheme: m
     perpendicular planes, plane i turned by theta_i per step, wavelengths spaced
-    geometrically from lam_min to lam_max), s the sequence's offset.
+    geometrically from lam_min to lam_max), s the sequence's offset.  The wavelengths are
+    fixed (lam_max 56 by default), so with a large offset range the absolute angle wraps
+    around and only the turn between two marked tokens is stable.
+    With `sep_anchor` the separator `|` also carries R^s v, the vector of the token that holds
+    the first addend: the position that predicts answer 0 can find its addend by matching its own
+    vector, and "one turn past the last one" then covers every later answer.  The answer tokens
+    carry no rotated vector either way.
       specific reading   "v marks addend 0, R v marks addend 1"   right only when s = 0
       general reading    "addend j+1 is the marked token one turn past addend j"  right for any s
     In training s = 0 on a fraction 1 - offset_p of the sequences and is drawn from
@@ -48,32 +54,42 @@ EXTRAP = 8          # evaluation offsets past the largest training/held-out offs
 
 
 class TwoGraftTask:
-    def __init__(self, src: MarkovSource, L=64, n_ans=4, n_planes=8, lam_min=2.5,
-                 offset_max=16, holdout=(3, 7, 11, 15), train_offsets=None):
+    def __init__(self, src: MarkovSource, L=64, n_ans=4, n_planes=8, lam_min=2.5, lam_max=56.0,
+                 offset_max=16, holdout_every=4, holdout=None, train_offsets=None, sep_anchor=False):
+        """Offsets: training draws nonzero offsets from 1..offset_max minus the held-out ones.
+        Held-out = every `holdout_every`-th offset (s % every == every-1; 0 = none), or the explicit
+        list `holdout`.  offset_max can be large (millions): nothing is tabulated per offset."""
         assert L >= src.k + 1 and n_ans <= L
         self.src, self.L, self.n_ans = src, L, n_ans
+        self.sep_anchor = sep_anchor                     # the separator carries the first mark's vector, R^s v
         self.A, self.SEP, self.vocab = src.A, src.A, src.A + 1
         self.T = L + n_ans                               # model input length
-        self.holdout = sorted(set(holdout))
+        every = np.arange(1, offset_max + 1, dtype=np.int64)
+        if holdout is not None:
+            self.holdout = np.unique(np.asarray(list(holdout), dtype=np.int64))
+        elif holdout_every and holdout_every > 1:
+            self.holdout = every[every % holdout_every == holdout_every - 1]
+        else:
+            self.holdout = np.zeros(0, dtype=np.int64)
         if train_offsets is None:
-            train_offsets = [s for s in range(1, offset_max + 1) if s not in self.holdout]
-        self.train_offsets = sorted(set(train_offsets))
-        assert not set(self.train_offsets) & set(self.holdout) and 0 not in self.train_offsets
-        top = max(self.train_offsets + self.holdout + [0])
-        self.extrap = list(range(top + 1, top + 1 + EXTRAP))
-        # rotation table: row q = features of R^q v, q = 0 .. max_step-1
+            self.train_offsets = np.setdiff1d(every, self.holdout)
+        else:
+            self.train_offsets = np.unique(np.asarray(list(train_offsets), dtype=np.int64))
+        assert len(self.train_offsets) and self.train_offsets.min() >= 1
+        assert not np.intersect1d(self.train_offsets, self.holdout).size
+        top = int(max(self.train_offsets.max(), self.holdout.max() if self.holdout.size else 0))
+        self.extrap = np.arange(top + 1, top + 1 + EXTRAP, dtype=np.int64)
+        # rotation: plane i turns by theta[i] per step.  The wavelengths are fixed by lam_min and lam_max
+        # and do not depend on the offset range, so offsets past lam_max wrap around in every plane.
         self.n_planes = m = n_planes
-        self.max_step = top + EXTRAP + n_ans
-        self.lam_min, self.lam_max = lam_min, 2.0 * self.max_step
+        self.lam_min, self.lam_max = lam_min, float(lam_max)
         ratio = self.lam_max / lam_min
         self.theta = np.array([2 * math.pi / lam_min * ratio ** (-(i / (m - 1) if m > 1 else 0.0)) for i in range(m)])
-        ang = np.arange(self.max_step)[:, None] * self.theta[None, :]
-        self.rot_table = (np.concatenate([np.cos(ang), np.sin(ang)], axis=1) / math.sqrt(m)).astype(np.float32)
 
     def eval_conditions(self):
-        """name -> list of offsets drawn uniformly for that evaluation."""
-        c = {"offset_0": [0], "offset_train": self.train_offsets, "offset_extrap": self.extrap}
-        if self.holdout:
+        """name -> array of offsets drawn uniformly for that evaluation."""
+        c = {"offset_0": np.zeros(1, dtype=np.int64), "offset_train": self.train_offsets, "offset_extrap": self.extrap}
+        if self.holdout.size:
             c["offset_heldout"] = self.holdout
         return c
 

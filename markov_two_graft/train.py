@@ -14,6 +14,7 @@ import argparse, json, math, os, time
 import numpy as np
 import torch
 import torch.nn.functional as F
+import naming
 from task import TwoGraftTask, MarkovSource
 from model2 import TwoGraftGPT
 
@@ -22,16 +23,24 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 
 
 def run_name(a):
-    m = a.k if a.m is None else a.m
-    return (f"A{a.A}_k{a.k}_m{m}_L{a.L}_n{a.n_ans}_{a.size}_{a.arm}_p{a.offset_p:g}_s{a.seed}"
-            + (f"_{a.tag}" if a.tag else ""))
+    return naming.run_name(a.A, a.k, a.m, a.L, a.n_ans, a.size, a.arm, a.offset_p, a.seed, a.offset_max, a.steps,
+                           a.lam_max, a.tag, a.sep_anchor)
+
+
+def brief(v):
+    """Offsets for the results JSON: the list when short, a summary when long."""
+    v = np.asarray(v)
+    return v.tolist() if v.size <= 64 else {"n": int(v.size), "min": int(v.min()), "max": int(v.max())}
+
+
+SMALL = {"tokens": np.uint8, "comp": np.uint8, "add": np.uint8, "pos": np.int16, "off": np.int64}
 
 
 class Pool:
     """Sequences pre-generated and kept on the device; batches are built there."""
     def __init__(self, task, n, rng, dev, offsets=None, offset_p=0.0, chunk=32768):
         parts = [task.sample(min(chunk, n - s), rng, offsets, offset_p) for s in range(0, n, chunk)]
-        cat = lambda key: torch.from_numpy(np.concatenate([p[key] for p in parts])).to(dev)
+        cat = lambda key: torch.from_numpy(np.concatenate([p[key].astype(SMALL[key]) for p in parts])).to(dev)
         self.tok, self.comp, self.pos, self.add, self.off = (cat(k) for k in ("tokens", "comp", "pos", "add", "off"))
         self.ref = task.reference_losses({k: np.concatenate([p[k] for p in parts[:1]]) for k in ("tokens", "add")})
         self.task, self.n, self.i, self.dev = task, n, 0, dev
@@ -39,15 +48,14 @@ class Pool:
         t = torch.arange(task.T, device=dev)
         self.seq_mask = ((t >= k - 1) & (t <= L - 2)).float()
         self.ans_mask = (t >= L).float()
-        self.unmarked = task.max_step
 
     def next(self, batch):
         if self.i + batch > self.n:
             self.i = 0
         sl = slice(self.i, self.i + batch); self.i += batch
-        tok = self.tok[sl]
-        b = {"inp": tok[:, :-1], "tgt": tok[:, 1:], "comp": self.comp[sl], "add": self.add[sl],
-             "pos": self.pos[sl], "off": self.off[sl]}
+        tok = self.tok[sl].long()                         # stored small (uint8 / int16), used as int64
+        b = {"inp": tok[:, :-1], "tgt": tok[:, 1:], "comp": self.comp[sl].long(), "add": self.add[sl].long(),
+             "pos": self.pos[sl].long(), "off": self.off[sl]}
         return b
 
     def grafts(self, b, arm, perm_rot=None, perm_oracle=None):
@@ -61,8 +69,10 @@ class Pool:
             oracle[:, task.L:] = comp
         if arm in ("rot", "both"):
             pos, off = (b["pos"], b["off"]) if perm_rot is None else (b["pos"][perm_rot], b["off"][perm_rot])
-            steps = torch.full((B, task.T), self.unmarked, dtype=torch.long, device=self.dev)
+            steps = torch.full((B, task.T), -1, dtype=torch.long, device=self.dev)
             steps.scatter_(1, pos, off[:, None] + torch.arange(task.n_ans, device=self.dev)[None, :])
+            if task.sep_anchor:
+                steps[:, task.L] = off                    # the separator: the same vector as the first marked token
         return oracle, steps
 
 
@@ -126,8 +136,16 @@ def main():
     ap.add_argument("--n-ans", type=int, default=4)
     ap.add_argument("--arm", default="both", choices=["none", "oracle", "rot", "both"])
     ap.add_argument("--offset-p", type=float, default=0.1, help="share of training sequences with a nonzero offset")
-    ap.add_argument("--offset-max", type=int, default=16)
-    ap.add_argument("--offset-holdout", default="3,7,11,15", help="offsets <= offset-max never trained on ('' for none)")
+    ap.add_argument("--offset-max", type=int, default=16, help="training offsets are 1..offset-max minus the held-out ones")
+    ap.add_argument("--samples-per-offset", type=float, default=None,
+                    help="set offset-max from the run size instead: steps*batch*offset-p offset sequences spread over "
+                         "enough offsets that each is seen this many times on average (<= 1: about once or never)")
+    ap.add_argument("--offset-holdout-every", type=int, default=4,
+                    help="hold out every N-th offset (s %% N == N-1) from training; 0 = none")
+    ap.add_argument("--offset-holdout", default="", help="explicit held-out offsets, e.g. 3,7,11,15 (overrides -every)")
+    ap.add_argument("--lam-max", type=float, default=56.0, help="longest rotation wavelength, in steps")
+    ap.add_argument("--sep-anchor", action="store_true",
+                    help="also add the first marked token's vector (R^s v) to the separator")
     ap.add_argument("--offset-train", default="", help="explicit training offsets (default: 1..offset-max minus holdout)")
     ap.add_argument("--n-planes", type=int, default=8)
     ap.add_argument("--lam-min", type=float, default=2.5)
@@ -150,6 +168,16 @@ def main():
     ap.add_argument("--tag", default="")
     a = ap.parse_args()
 
+    ints = lambda s: [int(v) for v in s.split(",") if v]
+    if a.sep_anchor and a.arm not in ("rot", "both"):
+        print("--sep-anchor ignored: this arm has no rotation graft", flush=True)
+        a.sep_anchor = False
+    if a.samples_per_offset is not None and a.offset_p == 0:
+        print("--samples-per-offset ignored: offset-p is 0, so --offset-max sets the evaluation range", flush=True)
+    elif a.samples_per_offset is not None:
+        assert a.samples_per_offset > 0 and not a.offset_train
+    a.offset_max = naming.resolve_offset_max(a.steps, a.batch, a.offset_p, a.samples_per_offset, a.offset_max,
+                                             a.offset_holdout_every, bool(a.offset_holdout))
     name = run_name(a)
     os.makedirs(a.out, exist_ok=True)
     out_path = os.path.join(a.out, name + ".json")
@@ -157,14 +185,16 @@ def main():
         print("exists, skipping", out_path); return
     dev = "cuda" if torch.cuda.is_available() else "cpu"
     torch.manual_seed(a.seed)
-    ints = lambda s: [int(v) for v in s.split(",") if v]
     src = MarkovSource(a.A, a.k, a.m, a.h, a.table_seed)
-    task = TwoGraftTask(src, a.L, a.n_ans, a.n_planes, a.lam_min, a.offset_max, ints(a.offset_holdout),
-                        ints(a.offset_train) or None)
+    task = TwoGraftTask(src, a.L, a.n_ans, a.n_planes, a.lam_min, a.lam_max, a.offset_max, a.offset_holdout_every,
+                        ints(a.offset_holdout) or None, ints(a.offset_train) or None, a.sep_anchor)
+    offset_seqs = a.steps * a.batch * a.offset_p
+    print(f"offsets: {len(task.train_offsets)} trained (1..{a.offset_max}), {len(task.holdout)} held out; "
+          f"{offset_seqs:.0f} offset sequences in training = {offset_seqs / len(task.train_offsets):.2f} per trained offset", flush=True)
     n_layer, d, n_head = SIZES[a.size]
     model = TwoGraftGPT(task.vocab, d, n_layer, n_head,
                         oracle_values=a.A if a.arm in ("oracle", "both") else 0,
-                        rot_table=task.rot_table if a.arm in ("rot", "both") else None,
+                        rot_theta=task.theta if a.arm in ("rot", "both") else None,
                         rot_scale=a.rot_scale, dir_seed=a.seed).to(dev)
     fwd = model if (a.no_compile or dev != "cuda") else torch.compile(model, mode="reduce-overhead")
 
@@ -177,8 +207,10 @@ def main():
     print(f"data generated in {time.time()-t_gen:.0f}s", flush=True)
     meta = {"name": name, **{k: v for k, v in vars(a).items() if k not in ("out", "wandb", "no_wandb", "no_compile")},
             "m": src.m, "lags": src.lags.tolist(), "description_bits": src.description_bits,
-            "n_layer": n_layer, "d": d, "n_params": model.n_params(), "train_offsets": task.train_offsets,
-            "eval_conditions": conds, "lam_max": task.lam_max, "ref": ref}
+            "n_layer": n_layer, "d": d, "n_params": model.n_params(), "train_offsets": brief(task.train_offsets),
+            "n_train_offsets": len(task.train_offsets), "n_heldout_offsets": len(task.holdout),
+            "samples_per_trained_offset": offset_seqs / len(task.train_offsets),
+            "eval_conditions": {c: brief(v) for c, v in conds.items()}, "ref": ref}
     print(json.dumps(meta))
 
     wb = None
@@ -216,6 +248,10 @@ def main():
         if (step + 1) % a.eval_every == 0 or step + 1 == a.steps:
             ev = eval_all(a.eval_batches, False)
             curve.append({"step": step + 1, **ev})
+            if step + 1 < a.steps:          # the curve so far, for anything watching the run (the dashboard)
+                with open(out_path + ".partial.tmp", "w") as f:
+                    json.dump({**meta, "curve": curve, "partial": True}, f)
+                os.replace(out_path + ".partial.tmp", out_path + ".partial")
             print(f"{name} step {step+1} train ans {ans.item():.3f} seq {seq.item():.3f} | "
                   + " ".join(f"{c[7:]} {v['ans_loss']:.3f}/{v['ans_acc']:.2f}" for c, v in ev.items())
                   + f" | seq {ev['offset_0']['seq_loss']:.3f} (bayes {ref['seq_bayes']:.3f}) ({time.time()-t0:.0f}s)", flush=True)
@@ -224,8 +260,11 @@ def main():
 
     final = eval_all(a.final_eval_batches, True)
     res = {**meta, "final": final, "curve": curve, "seconds": time.time() - t0}
-    with open(out_path, "w") as f:
+    with open(out_path + ".tmp", "w") as f:
         json.dump(res, f, indent=1)
+    os.replace(out_path + ".tmp", out_path)
+    if os.path.exists(out_path + ".partial"):
+        os.remove(out_path + ".partial")
     if wb:
         wb.summary.update({f"{c}/{k}": v for c, e in final.items() for k, v in e.items() if not isinstance(v, list)})
         wb.finish()

@@ -1,0 +1,211 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Two-graft generalisation experiments</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="top">
+  <div class="brand">
+    <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true"><circle cx="12" cy="12" r="8.5" fill="none" stroke="currentColor" stroke-width="2"/><path d="M12 12 L12 3.5 M12 12 L19.4 16.2" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+    <h1>Two-graft generalisation experiments</h1>
+  </div>
+  <nav class="tabs" role="tablist">
+    <button role="tab" id="tab-pod" aria-controls="panel-pod" aria-selected="true">Pod</button>
+    <button role="tab" id="tab-experiment" aria-controls="panel-experiment" aria-selected="false">Experiment</button>
+    <button role="tab" id="tab-runs" aria-controls="panel-runs" aria-selected="false">Runs</button>
+    <button role="tab" id="tab-results" aria-controls="panel-results" aria-selected="false">Results</button>
+  </nav>
+  <div class="podstate" id="podstate" title="Pod connection"><span class="dot"></span><span id="podstate-text">Pods not checked</span></div>
+</header>
+
+<main>
+  <!-- ------------------------------------------------------------------ Pod -->
+  <section id="panel-pod" role="tabpanel" aria-labelledby="tab-pod">
+    <div class="cols">
+      <div class="card">
+        <h2>RunPod connections</h2>
+        <p class="hint">Up to five pods; runs are spread over the ones that are set up. Pick a pod below, then in the RunPod console open that pod, choose <b>Connect</b>, and copy the line under <b>SSH over exposed TCP</b>. Paste it here to fill in the fields.</p>
+        <p class="msg" id="borrowed" hidden>These addresses come from the maze dashboard. They become this dashboard's own when you save one or set the pods up.</p>
+        <div class="podpick" id="podpick" role="group" aria-label="Pod to edit"></div>
+        <label class="field wide">
+          <span>Paste the ssh command</span>
+          <input id="paste" type="text" spellcheck="false" autocomplete="off" placeholder="ssh root@203.0.113.7 -p 22045 -i ~/.ssh/id_ed25519">
+        </label>
+        <div class="fields">
+          <label class="field"><span>Host</span><input id="host" type="text" spellcheck="false" autocomplete="off" placeholder="203.0.113.7"></label>
+          <label class="field narrow"><span>Port</span><input id="port" type="text" inputmode="numeric" autocomplete="off" placeholder="22"></label>
+          <label class="field narrow"><span>User</span><input id="user" type="text" spellcheck="false" autocomplete="off" placeholder="root"></label>
+          <label class="field wide"><span>Private key file <em>optional if ssh already finds it; you are asked for its passphrase if it has one</em></span><input id="key" type="text" spellcheck="false" autocomplete="off" placeholder="C:\Users\you\.ssh\id_ed25519"></label>
+        </div>
+        <div class="actions">
+          <button class="primary" id="btn-save">Save and test</button>
+          <button id="btn-remove" hidden>Remove this pod</button>
+          <button id="btn-forget" hidden>Forget passphrase</button>
+          <span class="msg" id="pod-msg" role="status"></span>
+        </div>
+        <p class="hint small">Saved to <code>markov_two_graft/dashboard/local/pods.json</code> on this computer. That folder is git-ignored.</p>
+      </div>
+
+      <div class="card">
+        <h2>Set up the pods</h2>
+        <p class="hint">Needed once per pod, and again after a pod has been stopped and restarted. It copies <code>markov_graft/dgp.py</code>, <code>markov_graft/model.py</code>, <code>markov_two_graft/*.py</code> and the pod scripts to <code>/workspace/mtg</code>, and installs tmux. Run it again after you change the training code.</p>
+        <label class="field wide">
+          <span>Weights &amp; Biases API key <em>optional</em></span>
+          <input id="wandb" type="password" autocomplete="off" placeholder="from wandb.ai/authorize">
+        </label>
+        <p class="hint small">Only needed for "Log training to Weights &amp; Biases" on the Experiment tab. The key goes to each pod's <code>~/.netrc</code>; this computer does not keep it.</p>
+        <div class="actions">
+          <button id="btn-setup">Set up all pods</button>
+          <button id="btn-setup-one" hidden>Set up this pod only</button>
+          <span class="msg" id="setup-msg" role="status"></span>
+        </div>
+        <pre class="log" id="setup-log" hidden></pre>
+      </div>
+    </div>
+  </section>
+
+  <!-- ----------------------------------------------------------- Experiment -->
+  <section id="panel-experiment" role="tabpanel" aria-labelledby="tab-experiment" hidden>
+    <div class="cols">
+      <div class="card">
+        <h2>What to train</h2>
+        <p class="hint">Every combination below is one training run of <code>markov_two_graft/train.py</code>. Lists are separated by commas.</p>
+        <div class="fields">
+          <label class="field"><span>Markov order</span><input id="ks" type="text" value="2"></label>
+          <label class="field"><span>Answer tokens</span><input id="n_ans" type="text" value="4"></label>
+          <label class="field"><span>Seeds</span><input id="seeds" type="text" value="0, 1"></label>
+        </div>
+        <p class="hint small" style="margin-top:6px">Order 2: the model can learn the table itself. Order 5: at the cliff, where the oracle is its only route to the completion.</p>
+        <div class="fields" style="margin-top:12px">
+          <label class="field wide"><span>Share of training sequences with a nonzero offset <em>the size of the general reading's advantage</em></span><input id="shares" type="text" value="0, 0.02, 0.1, 0.5"></label>
+        </div>
+        <p class="sub" style="margin:14px 0 6px;font-weight:550">Arms</p>
+        <div class="checks">
+          <label class="check"><input type="checkbox" class="arm" value="both" checked> <span>Both grafts <em>oracle completion + rotated marks</em></span></label>
+          <label class="check"><input type="checkbox" class="arm" value="rot" checked> <span>Rotation only <em>no oracle: the model has to know the table itself</em></span></label>
+          <label class="check"><input type="checkbox" class="arm" value="oracle"> <span>Oracle only <em>reference: cannot find the marked tokens</em></span></label>
+          <label class="check"><input type="checkbox" class="arm" value="none"> <span>No graft <em>reference</em></span></label>
+        </div>
+        <label class="check"><input id="anchor" type="checkbox" checked> <span>Anchor on <code>|</code> <em>the separator carries the same rotated vector as the token to add to the first completion</em></span></label>
+        <div class="fields" style="margin-top:14px">
+          <label class="field"><span>Model size</span>
+            <select id="size"><option value="xs">xs: 1 layer, d 32</option><option value="s">s: 2 layers, d 64</option><option value="m" selected>m: 4 layers, d 128</option><option value="l">l: 6 layers, d 256</option></select></label>
+          <label class="field"><span>Markov tokens per sequence</span><input id="L" type="number" min="8" max="512" value="64"></label>
+          <label class="field"><span>Markov-token loss weight</span><input id="seq_weight" type="number" min="0" step="0.1" value="1"></label>
+        </div>
+        <p class="hint small" style="margin-top:6px">A Markov-token loss weight of 0 trains on the answers only.</p>
+      </div>
+
+      <div class="card">
+        <h2>Run length and offset range</h2>
+        <div class="fields">
+          <label class="field"><span>Training steps</span><input id="steps" type="number" min="10" step="1000" value="6000"></label>
+          <label class="field"><span>Batch size</span><input id="batch" type="number" min="8" value="128"></label>
+        </div>
+        <p class="sub" id="seq-note" style="margin:8px 0 0"></p>
+        <p class="sub" style="margin:16px 0 0;font-weight:550">Offsets used in training</p>
+        <label class="radio"><input type="radio" name="offset_mode" value="max" checked> <span>Offsets 1 to</span> <input id="offset_max" type="number" min="2" value="16"> <em>the same range for every run</em></label>
+        <label class="radio"><input type="radio" name="offset_mode" value="spo"> <span>Keep each offset to</span> <input id="spo" type="number" min="0.000001" step="any" value="6400"> <span>samples</span> <em>longer runs and larger shares get a wider range</em></label>
+        <div class="fields" style="margin-top:14px">
+          <label class="field"><span>Hold out every N-th offset</span><input id="holdout_every" type="number" min="0" value="4"></label>
+          <label class="field"><span>Runs at once per pod</span><input id="parallel" type="number" min="1" max="16" value="4"></label>
+        </div>
+        <p class="hint small" style="margin-top:6px">Held-out offsets are never trained on and are scored separately; 0 holds none out. Runs at once share the pod's GPU.</p>
+        <label class="check"><input id="wandb-log" type="checkbox"> <span>Log training to Weights &amp; Biases <em>needs the key given in Set up the pods</em></span></label>
+        <p class="hint small">The first sweep (6,000 steps, offsets 1 to 16) had 6,400 samples per trained offset at a 10% share, and the models memorised the 12 offsets. A wider range, or fewer samples per offset, takes that option away.</p>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="cardhead">
+        <h2>Run plan</h2>
+        <span class="muted" id="plan-count"></span>
+        <span class="spacer"></span>
+        <span class="msg" id="launch-msg" role="status"></span>
+        <button class="primary" id="btn-launch">Queue on the pods</button>
+      </div>
+      <ul id="plan" class="plan"></ul>
+      <ul id="plan-notes" class="notes"></ul>
+    </div>
+  </section>
+
+  <!-- ----------------------------------------------------------------- Runs -->
+  <section id="panel-runs" role="tabpanel" aria-labelledby="tab-runs" hidden>
+    <div class="card">
+      <div class="cardhead">
+        <h2>On the pods</h2>
+        <span class="muted" id="gpu"></span>
+        <span class="spacer"></span>
+        <span class="msg" id="runs-msg" role="status"></span>
+        <span class="muted" id="sync-time"></span>
+        <button id="btn-refresh">Refresh</button>
+        <button id="btn-resume" hidden>Start queue</button>
+        <button class="danger" id="btn-stop">Cancel runs</button>
+      </div>
+      <div id="jobs-empty" class="empty">Nothing has been queued yet.</div>
+      <table id="jobs" class="jobs" hidden>
+        <thead><tr><th>Pod</th><th>Run</th><th>What</th><th>State</th><th>Progress</th></tr></thead>
+        <tbody></tbody>
+      </table>
+      <details class="statuslog">
+        <summary>Pod logs</summary>
+        <pre class="log" id="status-log"></pre>
+      </details>
+    </div>
+
+    <div class="card">
+      <h2>When the runs finish</h2>
+      <div class="fields">
+        <label class="field wide"><span>What should happen</span>
+          <select id="finish-mode">
+            <option value="none">Nothing: leave the pods running</option>
+            <option value="stop">Copy each pod's results to this computer, then stop that pod (this computer must stay on)</option>
+          </select></label>
+      </div>
+      <p class="hint small">Results files are small and are copied to <code>markov_two_graft/dashboard/local/results/</code> every time this page refreshes, so stopping only waits for the last ones. A pod is stopped, never deleted: <code>/workspace</code> survives and RunPod keeps billing its storage. After restarting a pod, set it up again.</p>
+      <div class="actions">
+        <button id="btn-save-now">Copy results now</button>
+        <button class="danger" id="btn-stop-pod">Copy results and stop every pod now</button>
+        <span class="msg" id="finish-msg" role="status"></span>
+      </div>
+    </div>
+  </section>
+
+  <!-- -------------------------------------------------------------- Results -->
+  <section id="panel-results" role="tabpanel" aria-labelledby="tab-results" hidden>
+    <div class="filters">
+      <label class="field"><span>Training setup</span><select id="group"></select></label>
+      <label class="field"><span>Arm</span><select id="arm"></select></label>
+      <span class="spacer"></span>
+      <span class="muted" id="results-note"></span>
+    </div>
+    <div id="charts" class="charts one"></div>
+    <div id="results-empty" class="empty big" hidden>
+      <p><b>No results yet.</b></p>
+      <p>Charts appear here when a run reports its first evaluation, and fill in as training goes on.</p>
+      <p>Results files in <code>markov_two_graft/results/</code> are shown too.</p>
+    </div>
+  </section>
+</main>
+
+<dialog id="unlock">
+  <form method="dialog" id="unlock-form">
+    <h2 id="unlock-title">SSH key passphrase</h2>
+    <p class="hint" id="unlock-why"></p>
+    <label class="field wide"><span>Passphrase</span><input id="unlock-pass" type="password" autocomplete="off"></label>
+    <p class="hint small">Kept in this server's memory until it stops. Not written to disk.</p>
+    <div class="actions">
+      <button class="primary" value="ok" id="unlock-ok">Unlock</button>
+      <button value="cancel" formnovalidate>Cancel</button>
+      <span class="msg bad" id="unlock-msg" role="alert"></span>
+    </div>
+  </form>
+</dialog>
+<div class="tooltip" id="tooltip" hidden></div>
+<script src="app.js"></script>
+</body>
+</html>

@@ -24,6 +24,8 @@ In training `s = 0` on a share `1 - offset_p` of sequences and is drawn from the
 - `model2.py`: `TwoGraftGPT` (two input-graft channels).
 - `train.py`: one run → `results/<name>.json`. Arms `none | oracle | rot | both`.
 - `sweep.py`: grid of runs on one GPU.
+- `naming.py`: run file names and the offset range (no torch; shared with the dashboard).
+- `dashboard/`: local web page to queue runs on RunPod pods and chart the results (`python markov_two_graft/dashboard/server.py`; see `dashboard/README.md`).
 
 ## What a run reports
 
@@ -39,9 +41,38 @@ Reading the result: general = `offset_heldout` and `offset_extrap` match `offset
 
 - Loss = answer loss + `--seq-weight` × Markov-token loss (default 1), each averaged over its own positions. With the Markov loss on, a model below the cliff learns the table itself and the oracle is redundant; at the cliff (k = 5) the oracle is the available route to `c_j`. `--seq-weight 0` trains on the answers only.
 - The separator target is not scored (the model has no absolute positions).
-- Default offsets: train on 1..16 except 3, 7, 11, 15 (held out); extrapolation 17..24.
+- Default offsets: train on 1..16 except 3, 7, 11, 15 (held out); extrapolation = the 8 offsets past the largest one (17..24).
 - Rotated vector norm 1 (`--rot-scale`); token embeddings start near norm 0.23 at d = 128.
 - `L = 64` Markov tokens per sequence, so a step carries a quarter of the Markov tokens of a `markov_graft` step (T = 256); the cliff may sit at a smaller table for the same step count.
+
+## More samples over a wider offset range
+
+The first sweep showed the model memorising the 12 trained offsets (100% on them, near chance on unseen ones). These options widen the offset range so that longer runs do not mean more samples per offset.
+
+- `--steps N`: training length. Every sequence is freshly sampled, so samples = steps × batch.
+- `--offset-max M`: training offsets are 1..M minus the held-out ones. M can be in the millions; nothing is tabulated per offset.
+- `--samples-per-offset X`: sets `--offset-max` from the run size, so that the `steps × batch × offset_p` offset sequences give each trained offset X samples on average. `X <= 1` means each offset is seen about once or never. Ignored when `offset_p` is 0 (then `--offset-max` sets the range used at evaluation).
+- `--offset-holdout-every N` (default 4): every N-th offset is held out for evaluation (offsets 3, 7, 11, ... at N = 4). `0` holds none out. `--offset-holdout 3,7,11,15` gives an explicit list instead.
+- `--lam-max` (default 56): longest rotation wavelength. It no longer grows with the offset range, so offsets past it wrap around and the absolute angle stops identifying the step.
+- `--n-ans J`: number of answer tokens (default 4).
+- `--sep-anchor`: also add the first marked token's vector (`R^s v`) to the separator `|`. The position that predicts the first answer can then find its addend by matching its own vector, and "one turn past the last one" covers every later answer. Off by default; run names gain `_anc`. Ignored for arms without the rotation graft. Answer tokens still carry no rotated vector.
+
+The run prints, and the results file records (`n_train_offsets`, `samples_per_trained_offset`), how many offsets are trained and how many samples each gets. Offset lists longer than 64 are stored as `{n, min, max}`.
+
+Run names gain `_o<offset_max>` and `_st<steps>` when those differ from 16 and 6000, so new runs do not collide with the first sweep's files.
+
+For reference, the first sweep had 6,400 samples per trained offset at `offset_p` 0.1 (1,280 at 0.02; 32,000 at 0.5).
+
+    # 10x the samples, same 6,400 samples per offset as before (120 trained offsets instead of 12)
+    python train.py --k 2 --steps 60000 --offset-p 0.1 --samples-per-offset 6400
+    # same run length as before, each offset seen about once (76,800 trained offsets)
+    python train.py --k 2 --offset-p 0.1 --samples-per-offset 1
+    # a whole sweep with options passed to every run after "--"
+    python sweep.py --steps 60000 -- --samples-per-offset 64 --n-ans 8
+
+Training data is generated up front and held on the GPU at about 90 bytes per sequence (0.7 GB for 60,000 steps at batch 128).
+
+Defaults are unchanged: `python train.py` with no new options reproduces the first sweep's runs (checked on CPU to 2e-7 in every final metric).
 
 ## Run
 
