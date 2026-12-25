@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
 """POD-SIDE status report for the two-graft dashboard: one JSON object on stdout (standard library only).
 
-server.py pipes this file to `python3 - [run ids ...]` over ssh, so the pod always answers with the version in
+server.py pipes this file to `python3 - [run ids ...] [--attn run ids ...]` over ssh, so the pod always answers with the version in
 the checkout.  It must never raise: anything it cannot read is left out.
 
   setup    has "Set up pod" completed since this pod last started (marker on the container disk)
   running  is the tmux session `mtg` (pod/runner.py) alive        queue   run ids still waiting
-  jobs     {id: {state, step, steps, has_result, curve}}  one per /workspace/mtg-dash/runs/<id>
+  jobs     {id: {state, step, steps, has_result, has_ckpt, has_attn, curve}}  one per /workspace/mtg-dash/runs/<id>
+           has_ckpt / has_attn: checkpoints/<id>.pt and attention/<id>.json exist (runs queued with --save-ckpt)
            curve = train.py's curve so far, cut down to answer accuracy and loss per evaluation condition
   results  {id: the whole results file} for the run ids given on the command line that have finished
+  attention  {id: the whole attention file} for the run ids given after --attn
   status   last lines of /workspace/mtg-dash/STATUS       gpu   nvidia-smi one-liner
 """
 import json
@@ -43,7 +45,8 @@ def slim(curve):
 
 
 def job(d):
-    out = {"state": "queued", "step": None, "steps": None, "has_result": False, "curve": [], "error": ""}
+    out = {"state": "queued", "step": None, "steps": None, "has_result": False, "has_ckpt": False, "has_attn": False,
+           "curve": [], "error": ""}
     try:
         out["state"] = (d / "state").read_text().strip() or "queued"
     except OSError:
@@ -57,6 +60,8 @@ def job(d):
         out["step"] = int(hits[-1])
     res = ROOT / "results" / f"{d.name}.json"
     out["has_result"] = res.exists()
+    out["has_ckpt"] = (ROOT / "checkpoints" / f"{d.name}.pt").exists()
+    out["has_attn"] = (ROOT / "attention" / f"{d.name}.json").exists()
     if out["state"].startswith("failed"):
         lines = [ln for ln in log.strip().splitlines() if ln.strip()]
         out["error"] = lines[-1][-300:] if lines else ""
@@ -69,7 +74,10 @@ def job(d):
 
 
 def main():
-    wanted = [a for a in sys.argv[1:] if re.fullmatch(r"[A-Za-z0-9_.-]+", a)]
+    argv = sys.argv[1:]
+    cut = argv.index("--attn") if "--attn" in argv else len(argv)
+    wanted = [a for a in argv[:cut] if re.fullmatch(r"[A-Za-z0-9_.-]+", a)]
+    wanted_attn = [a for a in argv[cut + 1:] if re.fullmatch(r"[A-Za-z0-9_.-]+", a)]
     running = subprocess.run("tmux has-session -t mtg", shell=True, capture_output=True).returncode == 0
     jobs = {}
     for d in sorted((ROOT / "runs").glob("*")):
@@ -77,7 +85,8 @@ def main():
             try:
                 jobs[d.name] = job(d)
             except Exception as e:      # one unreadable run must not hide the others
-                jobs[d.name] = {"state": "queued", "step": None, "steps": None, "has_result": False, "curve": [],
+                jobs[d.name] = {"state": "queued", "step": None, "steps": None, "has_result": False, "has_ckpt": False,
+                                "has_attn": False, "curve": [],
                                 "error": f"status unreadable ({type(e).__name__})"}
     q = ROOT / "queue.txt"
     queue = [ln.split()[0] for ln in q.read_text().splitlines() if ln.strip()] if q.exists() else []
@@ -92,10 +101,16 @@ def main():
             results[name] = json.loads((ROOT / "results" / f"{name}.json").read_text())
         except (OSError, ValueError):
             pass
+    attention = {}
+    for name in wanted_attn[:20]:
+        try:
+            attention[name] = json.loads((ROOT / "attention" / f"{name}.json").read_text())
+        except (OSError, ValueError):
+            pass
     print(json.dumps({
         "setup": Path("/root/.mtg-dashboard-setup-ok").exists(),
         "wandb_key": (Path.home() / ".netrc").exists() and "api.wandb.ai" in tail(Path.home() / ".netrc"),
-        "running": running, "queue": queue, "jobs": jobs, "results": results,
+        "running": running, "queue": queue, "jobs": jobs, "results": results, "attention": attention,
         "parallel": tail(ROOT / "parallel", 20).strip(),
         "status": tail(ROOT / "STATUS", 3000).splitlines()[-14:],
         "gpu": sh("nvidia-smi --query-gpu=name,utilization.gpu,memory.used,memory.total --format=csv,noheader"),

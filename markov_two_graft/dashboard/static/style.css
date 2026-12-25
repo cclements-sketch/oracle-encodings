@@ -246,3 +246,24 @@ td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
 .results-table td, .results-table th { white-space: nowrap; }
 .results-table td:first-child { font-family: var(--mono); font-size: 12px; }
 progress { width: 120px; height: 8px; vertical-align: middle; accent-color: var(--accent); }
+
+/* ---- attention tab: one hue from the surface (0) to full (1); the dark value is chosen for the dark surface */
+:root { --heat: #0f4a96; --heat-text: #ffffff; }
+@media (prefers-color-scheme: dark) { :root { --heat: #9dc8f7; --heat-text: #0b0b0b; } }
+.chart .heatwrap { max-height: none; overflow-x: auto; border-top: 0; }
+.heatmap { border-collapse: separate; border-spacing: 2px; width: auto; font-variant-numeric: tabular-nums; }
+.heatmap th, .heatmap td { border: 0; padding: 4px 6px; }
+.heatmap thead th { position: static; }
+.heatmap tbody th { font-weight: 400; color: var(--text); font-size: 12.5px; white-space: nowrap; padding-right: 12px; }
+.heatmap td.heat { text-align: right; border-radius: 3px; min-width: 46px; color: var(--text); }
+.heatmap thead th.num { min-width: 46px; }
+.heatmap td.heat.hot { color: var(--heat-text); }
+.heatmap td.heat.faint { color: var(--text-2); }
+.heatmap tr.accrow th, .heatmap tr.accrow td { color: var(--text-2); padding-bottom: 8px; }
+.heatmap tr.headrow { cursor: pointer; }
+.heatmap tr.headrow:hover th { text-decoration: underline; }
+.heatmap tr.headrow.picked th { font-weight: 650; box-shadow: inset 3px 0 0 var(--accent); padding-left: 9px; }
+.heatmap tr.newlayer th, .heatmap tr.newlayer td { border-top: 8px solid transparent; background-clip: padding-box; }
+.heatmap.roles tbody th { white-space: normal; min-width: 190px; }
+#panel-attention .filters .field { flex: 1 1 220px; }
+#att-charts[hidden], #panel-attention .filters[hidden] { display: none; }

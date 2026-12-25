@@ -17,6 +17,9 @@ What it does
   Runs tab        the queues: each pod trains several runs at once (pod/runner.py), spread by launch().
   Results tab     answer accuracy by evaluation offsets, and against training step.  Results are cached under
                   local/results/ so the tab still works once the pod is gone; markov_two_graft/results/ is read too.
+  Attention tab   for runs queued with "Save the model and measure attention" (train.py --save-ckpt): per head and
+                  answer, the attention on the correct marked token (attention.py).  The measurement is made on the
+                  pod at the end of the run and cached under local/attention/; markov_two_graft/attention/ is read too.
 
 Pod layout: code in /workspace/mtg, everything this dashboard writes in /workspace/mtg-dash (see pod/runner.py).
 """
@@ -49,6 +52,8 @@ STATIC = HERE / "static"
 LOCAL = HERE / "local"                  # git-ignored: pod addresses, cached results
 RESULTS = LOCAL / "results"
 EXTRA_RESULTS = EXP_ROOT / "results"    # results copied from a pod by hand (the first sweep) are shown too
+ATTENTION = LOCAL / "attention"         # attention.py's files, one per run that saved its model
+EXTRA_ATTENTION = EXP_ROOT / "attention"
 PODS_CFG = LOCAL / "pods.json"
 MAZE_PODS_CFG = REPO_ROOT / "maze" / "dashboard" / "local" / "pods.json"    # offered until this dashboard has its own
 MAX_PODS = 5
@@ -406,7 +411,7 @@ def stop_pod(note, pod: int):
 # ---------------------------------------------------------------------------------------------
 # pod setup
 # ---------------------------------------------------------------------------------------------
-SHIPPED = ["naming.py", "task.py", "model2.py", "train.py", "sweep.py"]
+SHIPPED = ["naming.py", "task.py", "model2.py", "train.py", "sweep.py", "attention.py"]
 WANDB_KEY = {"value": ""}
 
 
@@ -502,7 +507,9 @@ def group_of(meta: dict) -> str:
 
 def plan(body: dict) -> dict:
     """The runs a settings form asks for.  -> {"runs": [{id, args, arm, k, n_ans, offset_p, seed, offset_max,
-    n_train_offsets, samples_per_offset}], "notes": [...]}"""
+    n_train_offsets, samples_per_offset, ckpt}], "notes": [...]}
+    ckpt (the "Save the model and measure attention" box) adds --save-ckpt.  It is not part of the run name: the
+    same run with and without a checkpoint is one run, complete only once its attention file exists."""
     def ints(key, lo, hi, what, most=12):
         raw = body.get(key)
         vals = raw if isinstance(raw, list) else re.split(r"[,\s]+", str(raw if raw is not None else "").strip())
@@ -550,6 +557,7 @@ def plan(body: dict) -> dict:
     spo = num("spo", 1e-6, 1e9, "Samples per offset", float) if mode == "spo" else None
     if max(ks) + 1 > L or max(n_answers) > L:
         raise ValueError("Markov tokens per sequence must exceed the Markov order and the number of answers.")
+    ckpt = bool(body.get("ckpt"))
     tag = "-".join(t for t in (f"b{batch}" if batch != 128 else "", f"h{every}" if every != 4 else "",
                                f"sw{seq_weight:g}" if seq_weight != 1 else "") if t)
 
@@ -577,8 +585,9 @@ def plan(body: dict) -> dict:
                         args += ["--tag", tag] if tag else []
                         args += ["--sep-anchor"] if anchor else []
                         args += [] if body.get("wandb") else ["--no-wandb"]
+                        args += ["--save-ckpt"] if ckpt else []
                         runs.append({"id": job_id, "args": [str(a) for a in args], "arm": arm, "k": k, "n_ans": n,
-                                     "offset_p": p, "seed": seed, "offset_max": o, "n_train_offsets": n_train, "anchor": anchor,
+                                     "offset_p": p, "seed": seed, "offset_max": o, "n_train_offsets": n_train, "anchor": anchor, "ckpt": ckpt,
                                      "samples_per_offset": steps * batch * p / n_train if arm in ROT_ARMS else None})
     for r in runs:
         if not ID_RE.match(r["id"]) or not all(re.fullmatch(r"[A-Za-z0-9_.-]+", a) for a in r["args"]):
@@ -591,6 +600,9 @@ def plan(body: dict) -> dict:
         notes.append(f"Each run keeps its training data on the GPU: about {gb:.1f} GB at these settings.")
     if spo is not None and 0 in shares and len(shares) > 1:
         notes.append(f"Runs with offset share 0 are scored on offsets 1..{widest:,}, the widest range of the other shares.")
+    if ckpt and not body.get("wandb"):
+        notes.append("Without \"Log training to Weights & Biases\" the checkpoints stay on the pod only "
+                     f"({REMOTE_DASH}/checkpoints) and go when the pod is deleted. Attention is still measured.")
     if any(a not in ROT_ARMS for a in arms):
         notes.append("Arms without the rotation graft are trained once per order, answer count and seed: "
                      "the offsets do not reach them.")
@@ -658,12 +670,42 @@ def cached_results() -> dict:
     return out
 
 
+def attention_files() -> dict:
+    """{run id: path} of the attention files kept on this computer (the dashboard's cache wins over attention/)."""
+    out = {}
+    for folder in (EXTRA_ATTENTION, ATTENTION):
+        if folder.is_dir():
+            out.update({f.stem: f for f in sorted(folder.glob("*.json")) if ID_RE.match(f.stem)})
+    return out
+
+
+def attention_summary(path: Path) -> dict | None:
+    """What the page lists about an attention file without loading all of it."""
+    try:
+        mtime = path.stat().st_mtime
+        if _VIEWS.get(str(path), (None,))[0] != mtime:
+            a = json.loads(path.read_text(encoding="utf-8"))
+            _VIEWS[str(path)] = (mtime, {"conds": [c for c in CONDS if c in (a.get("conds") or {})],
+                                         "checkpoint": a.get("checkpoint") or {}})
+        return _VIEWS[str(path)][1]
+    except (OSError, ValueError, AttributeError, TypeError):
+        return None
+
+
+def with_attention(jobs: dict) -> dict:
+    """Mark the job views whose run has an attention file here."""
+    for job_id, path in attention_files().items():
+        if job_id in jobs and (summary := attention_summary(path)):
+            jobs[job_id]["attention"] = summary
+    return jobs
+
+
 def job_view(job_id: str, state: str, result: dict | None, extra: dict | None = None) -> dict | None:
     meta = parse_id(job_id)
     if meta is None:
         return None
     v = {"state": state, "meta": meta, "group": group_of(meta), "step": None, "steps": meta["steps"], "error": "",
-         "final": None, "curve": [], "pod": None}
+         "final": None, "curve": [], "pod": None, "attention": None}
     if extra:
         v.update(extra)
     if result:
@@ -674,9 +716,12 @@ def job_view(job_id: str, state: str, result: dict | None, extra: dict | None = 
 # ---------------------------------------------------------------------------------------------
 # status of the pods
 # ---------------------------------------------------------------------------------------------
-def pod_report(pod: int, wanted: list[str] | None = None) -> dict:
-    """Run pod/report.py on the pod (piped to `python3 -`); `wanted` = finished run ids whose results file to send."""
+def pod_report(pod: int, wanted: list[str] | None = None, attn: list[str] | None = None) -> dict:
+    """Run pod/report.py on the pod (piped to `python3 -`); `wanted` = finished run ids whose results file to
+    send, `attn` = run ids whose attention file to send."""
     args = " ".join(shlex.quote(w) for w in (wanted or []) if ID_RE.match(w))
+    if attn:
+        args += " --attn " + " ".join(shlex.quote(w) for w in attn if ID_RE.match(w))
     rc, out = ssh(pod, f"python3 - {args}", stdin=(HERE / "pod" / "report.py").read_bytes(), timeout=90)
     start = out.rfind("\n{") + 1 if not out.startswith("{") else 0
     try:
@@ -701,10 +746,38 @@ def going(rep: dict) -> bool:
                 or any(j.get("state") == "training" for j in rep.get("jobs", {}).values()))
 
 
+def fetch_attention(pod: int, rep: dict) -> list[str]:
+    """Copy the attention files this computer does not have yet from one pod, each together with its run's
+    results file: the run may have been trained before without a checkpoint, and the results kept here should
+    be those of the model the attention was measured on.  -> run ids still missing."""
+    have = {f.stem for f in ATTENTION.glob("*.json")} if ATTENTION.is_dir() else set()
+    want = sorted(j for j, v in rep.get("jobs", {}).items()
+                  if v.get("has_attn") and v.get("has_result") and v.get("state") == "done" and j not in have and ID_RE.match(j))
+    while want:
+        got = pod_report(pod, want[:20], want[:20])
+        att, res = got.get("attention", {}), got.get("results", {})
+        ATTENTION.mkdir(parents=True, exist_ok=True)
+        RESULTS.mkdir(parents=True, exist_ok=True)
+        done = [j for j in want[:20] if isinstance(att.get(j), dict) and isinstance(res.get(j), dict)]
+        for job_id in done:
+            (RESULTS / f"{job_id}.json").write_text(json.dumps(res[job_id]), encoding="utf-8")
+            (ATTENTION / f"{job_id}.json").write_text(json.dumps(att[job_id]), encoding="utf-8")
+        if not done:
+            return want                 # nothing came back: do not loop for ever
+        want = [j for j in want if j not in done]
+    return []
+
+
 def fetch_results(pod: int, rep: dict) -> list[str]:
-    """Copy the results files this computer does not have yet from one pod.  -> run ids still missing."""
+    """Copy the results files (and attention files) this computer does not have yet from one pod.
+    -> run ids still missing."""
+    missing = fetch_attention(pod, rep)
     have = {f.stem for f in RESULTS.glob("*.json")} if RESULTS.is_dir() else set()
     want = sorted(j for j, v in rep.get("jobs", {}).items() if v.get("has_result") and j not in have and ID_RE.match(j))
+    return missing + _fetch_plain(pod, want)
+
+
+def _fetch_plain(pod: int, want: list[str]) -> list[str]:
     while want:
         got = pod_report(pod, want[:60]).get("results", {})
         RESULTS.mkdir(parents=True, exist_ok=True)
@@ -759,6 +832,7 @@ def sync() -> dict:
         if job_id not in jobs and (v := job_view(job_id, "done", res)):
             jobs[job_id] = v
     up = [p for p in pods if p["reachable"]]
+    with_attention(jobs)
     return {"pods": pods, "jobs": jobs, "finish": FINISHER.snapshot(), "reachable": bool(up),
             "error": "; ".join(f"{pod_name(p['pod'])}: {p['error']}" for p in pods if p["error"]),
             "running": any(p["running"] for p in up), "stalled": any(p["stalled"] for p in up),
@@ -787,11 +861,24 @@ def launch(body: dict) -> dict:
     if not ready:
         why = "; ".join(f"{pod_name(i)}: {r if not isinstance(r, dict) else 'not set up'}" for i, r in sorted(reps.items()))
         raise RuntimeError("No pod is ready (" + (why or "no pod has an address") + "). Use the Pod tab first.")
-    saved = cached_results()
-    known = {j: v.get("state", "") for r in reps.values() if isinstance(r, dict) for j, v in r.get("jobs", {}).items()
-             if v.get("state") in ("queued", "training", "done")}
-    skipped = [r["id"] for r in runs if r["id"] in saved or r["id"] in known]
-    todo = [r for r in runs if r["id"] not in saved and r["id"] not in known]
+    saved, measured = cached_results(), attention_files()
+    known = {}                          # run id -> its job on a pod, where it is queued, training or done
+    for r in reps.values():
+        for j, v in (r.get("jobs", {}) if isinstance(r, dict) else {}).items():
+            if v.get("state") in ("queued", "training", "done") and job_rank(v["state"]) < job_rank(known.get(j, {}).get("state", "failed")):
+                known[j] = v
+
+    def settled(r):
+        """Nothing to do for this run: it is under way, or everything asked of it already exists."""
+        j = known.get(r["id"], {})
+        if j.get("state") in ("queued", "training"):
+            return True
+        if r["ckpt"]:                   # trained before without a checkpoint: train it again
+            return r["id"] in measured or bool(j.get("has_attn"))
+        return r["id"] in saved or j.get("state") == "done"
+
+    skipped = [r["id"] for r in runs if settled(r)]
+    todo = [r for r in runs if not settled(r)]
     load = {i: len(reps[i].get("queue", [])) + sum(j.get("state") == "training" for j in reps[i].get("jobs", {}).values())
             for i in ready}
     lines, assigned = {i: [] for i in ready}, {}
@@ -1001,7 +1088,16 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/api/state":
             self.send_json({"pods": load_pods(), "own_pods": PODS_CFG.exists(), "task": TASK.snapshot(),
                             "unlocked": sorted(PASSPHRASES), "finish": FINISHER.snapshot(),
-                            "jobs": {k: v for k, r in cached_results().items() if (v := job_view(k, "done", r))}})
+                            "jobs": with_attention({k: v for k, r in cached_results().items() if (v := job_view(k, "done", r))})})
+        elif path == "/api/attention":      # ?id=<run id>: that run's attention file
+            job_id = (re.search(r"[?&]id=([A-Za-z0-9_.-]+)", self.path) or [None, ""])[1]
+            f = attention_files().get(job_id) if ID_RE.match(job_id) else None
+            if f is None:
+                return self.send_json({"error": "no attention measurement for that run"}, 404)
+            try:
+                self.send_json(json.loads(f.read_text(encoding="utf-8")))
+            except (OSError, ValueError):
+                self.send_json({"error": "that attention file cannot be read"}, 404)
         elif path == "/api/task":
             self.send_json(TASK.snapshot())
         else:
@@ -1068,8 +1164,10 @@ class Handler(BaseHTTPRequestHandler):
             elif path == "/api/plan":
                 out = plan(body)
                 saved = cached_results()
+                measured = attention_files()
                 for r in out["runs"]:
                     r["saved"] = r["id"] in saved
+                    r["measured"] = r["id"] in measured
             elif path == "/api/launch":
                 out = launch(body)
             elif path == "/api/stop":

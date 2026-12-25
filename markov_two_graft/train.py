@@ -9,6 +9,10 @@ no absolute positions).  Evaluated per offset condition (task.eval_conditions):
               counted where that differs from the right answer.  High swap_rate = the model
               found the marked tokens and mis-ordered them.
   *_shuf_rot / *_shuf_oracle   answer loss with that graft shuffled across sequences.
+
+--save-ckpt keeps the trained model: checkpoints/<name>.pt (weights + the run's settings), logged to W&B as the
+artifact model-<name> when W&B is on, and attention/<name>.json, the per-head attention measurement of
+attention.py.  A run whose results exist but whose checkpoint or attention file does not is trained again.
 """
 import argparse, json, math, os, time
 import numpy as np
@@ -166,6 +170,11 @@ def main():
     ap.add_argument("--no-wandb", action="store_true")
     ap.add_argument("--no-compile", action="store_true")
     ap.add_argument("--tag", default="")
+    ap.add_argument("--save-ckpt", action="store_true",
+                    help="save the trained model (and log it to W&B as an artifact), then measure per-head attention")
+    ap.add_argument("--ckpt-dir", default=None, help="default: checkpoints/ next to --out")
+    ap.add_argument("--attn-dir", default=None, help="default: attention/ next to --out")
+    ap.add_argument("--attn-batches", type=int, default=16, help="batches per evaluation condition for the attention measurement")
     a = ap.parse_args()
 
     ints = lambda s: [int(v) for v in s.split(",") if v]
@@ -181,8 +190,13 @@ def main():
     name = run_name(a)
     os.makedirs(a.out, exist_ok=True)
     out_path = os.path.join(a.out, name + ".json")
+    base = os.path.dirname(os.path.abspath(a.out))
+    ckpt_path = os.path.join(a.ckpt_dir or os.path.join(base, "checkpoints"), name + ".pt")
+    attn_path = os.path.join(a.attn_dir or os.path.join(base, "attention"), name + ".json")
     if os.path.exists(out_path):
-        print("exists, skipping", out_path); return
+        if not a.save_ckpt or (os.path.exists(ckpt_path) and os.path.exists(attn_path)):
+            print("exists, skipping", out_path); return
+        print("results exist but the checkpoint or the attention file does not: training again", flush=True)
     dev = "cuda" if torch.cuda.is_available() else "cpu"
     torch.manual_seed(a.seed)
     src = MarkovSource(a.A, a.k, a.m, a.h, a.table_seed)
@@ -205,7 +219,7 @@ def main():
                   for i, (c, offs) in enumerate(conds.items())}
     ref = eval_pools["offset_0"].ref
     print(f"data generated in {time.time()-t_gen:.0f}s", flush=True)
-    meta = {"name": name, **{k: v for k, v in vars(a).items() if k not in ("out", "wandb", "no_wandb", "no_compile")},
+    meta = {"name": name, **{k: v for k, v in vars(a).items() if k not in ("out", "wandb", "no_wandb", "no_compile", "ckpt_dir", "attn_dir", "attn_batches")},
             "m": src.m, "lags": src.lags.tolist(), "description_bits": src.description_bits,
             "n_layer": n_layer, "d": d, "n_params": model.n_params(), "train_offsets": brief(task.train_offsets),
             "n_train_offsets": len(task.train_offsets), "n_heldout_offsets": len(task.holdout),
@@ -260,6 +274,12 @@ def main():
 
     final = eval_all(a.final_eval_batches, True)
     res = {**meta, "final": final, "curve": curve, "seconds": time.time() - t0}
+    if a.save_ckpt:
+        import attention
+        res["checkpoint"] = attention.save_checkpoint(model, meta, ckpt_path, wb)
+        att = attention.measure(model, eval_pools, a.arm, a.batch, min(a.attn_batches, a.final_eval_batches), dev)
+        attention.write(attn_path, {**meta, "checkpoint": res["checkpoint"], **att})
+        print("wrote", ckpt_path, "and", attn_path, flush=True)
     with open(out_path + ".tmp", "w") as f:
         json.dump(res, f, indent=1)
     os.replace(out_path + ".tmp", out_path)

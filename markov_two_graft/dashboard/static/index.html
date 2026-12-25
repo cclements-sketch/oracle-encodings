@@ -18,6 +18,7 @@
     <button role="tab" id="tab-experiment" aria-controls="panel-experiment" aria-selected="false">Experiment</button>
     <button role="tab" id="tab-runs" aria-controls="panel-runs" aria-selected="false">Runs</button>
     <button role="tab" id="tab-results" aria-controls="panel-results" aria-selected="false">Results</button>
+    <button role="tab" id="tab-attention" aria-controls="panel-attention" aria-selected="false">Attention</button>
   </nav>
   <div class="podstate" id="podstate" title="Pod connection"><span class="dot"></span><span id="podstate-text">Pods not checked</span></div>
 </header>
@@ -116,6 +117,8 @@
         </div>
         <p class="hint small" style="margin-top:6px">Held-out offsets are never trained on and are scored separately; 0 holds none out. Runs at once share the pod's GPU.</p>
         <label class="check"><input id="wandb-log" type="checkbox"> <span>Log training to Weights &amp; Biases <em>needs the key given in Set up the pods</em></span></label>
+        <label class="check"><input id="ckpt" type="checkbox"> <span>Save the model and measure attention <em>runs already trained without a saved model are trained again</em></span></label>
+        <p class="hint small">The saved model is logged to Weights &amp; Biases as the artifact <code>model-&lt;run name&gt;</code> when logging is ticked, and kept on the pod under <code>/workspace/mtg-dash/checkpoints</code>. The Attention tab shows the measurement.</p>
         <p class="hint small">The first sweep (6,000 steps, offsets 1 to 16) had 6,400 samples per trained offset at a 10% share, and the models memorised the 12 offsets. A wider range, or fewer samples per offset, takes that option away.</p>
       </div>
     </div>
@@ -188,6 +191,25 @@
       <p><b>No results yet.</b></p>
       <p>Charts appear here when a run reports its first evaluation, and fill in as training goes on.</p>
       <p>Results files in <code>markov_two_graft/results/</code> are shown too.</p>
+    </div>
+  </section>
+
+  <!-- ------------------------------------------------------------ Attention -->
+  <section id="panel-attention" role="tabpanel" aria-labelledby="tab-attention" hidden>
+    <div class="filters">
+      <label class="field"><span>Run</span><select id="att-run"></select></label>
+      <label class="field"><span>Compare with</span><select id="att-other"></select></label>
+      <label class="field"><span>Evaluation offsets</span><select id="att-cond"></select></label>
+      <label class="field"><span>Measure</span><select id="att-measure">
+        <option value="share">Attention on the correct token</option>
+        <option value="top">How often the correct token gets the most attention</option>
+      </select></label>
+    </div>
+    <div id="att-charts" class="charts"></div>
+    <div id="att-empty" class="empty big" hidden>
+      <p><b>No attention measurements yet.</b></p>
+      <p>On the Experiment tab, tick <b>Save the model and measure attention</b> and queue the runs.</p>
+      <p>Each run then saves its model and measures, for every head, how much attention goes to the correct marked token.</p>
     </div>
   </section>
 </main>

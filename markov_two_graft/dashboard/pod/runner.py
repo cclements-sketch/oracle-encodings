@@ -8,6 +8,8 @@ nothing is training.
 
 Per run, in /workspace/mtg-dash/runs/<id>/:  state (queued | training | done | failed: ...), args, train.log.
 Results are train.py's own files in /workspace/mtg-dash/results/ (<id>.json, and <id>.json.partial while training).
+A run queued with --save-ckpt also leaves checkpoints/<id>.pt and attention/<id>.json there, and counts as done
+only once both exist: a run that was trained before without a checkpoint is trained again.
 
 With N > 1 the runs share the GPU through CUDA MPS, as markov_graft/pod_launch.sh does: without it several
 small runs on one GPU are slower than one after another.  The MPS daemon is restarted whenever the runner
@@ -44,6 +46,14 @@ def pop():
         return lines[0]
 
 
+def complete(job, args):
+    """Is everything this run was asked for on disk?"""
+    if not (ROOT / "results" / f"{job}.json").exists():
+        return False
+    return "--save-ckpt" not in args or ((ROOT / "checkpoints" / f"{job}.pt").exists()
+                                         and (ROOT / "attention" / f"{job}.json").exists())
+
+
 def parallel():
     try:
         return max(1, min(16, int((ROOT / "parallel").read_text().strip())))
@@ -74,15 +84,15 @@ def main():
     (ROOT / "results").mkdir(exist_ok=True)
     extra = start_mps() if parallel() > 1 else {}
     env = {**os.environ, **extra, "PYTHONUNBUFFERED": "1", "OMP_NUM_THREADS": "4", "MKL_NUM_THREADS": "4"}
-    live = {}                                                   # run id -> (process, log file)
+    live = {}                                                   # run id -> (process, log file, arguments)
     while True:
-        for job, (proc, log) in list(live.items()):
+        for job, (proc, log, args) in list(live.items()):
             rc = proc.poll()
             if rc is None:
                 continue
             log.close()
             del live[job]
-            ok = rc == 0 and (ROOT / "results" / f"{job}.json").exists()
+            ok = rc == 0 and complete(job, args)
             (ROOT / "runs" / job / "state").write_text("done\n" if ok else f"failed: train.py exited with code {rc}\n")
             say(f"{job}: {'done' if ok else f'FAILED (exit code {rc}, see runs/{job}/train.log)'}")
         while len(live) < parallel():
@@ -92,7 +102,7 @@ def main():
             job, *args = line.split()
             d = ROOT / "runs" / job
             d.mkdir(parents=True, exist_ok=True)
-            if (ROOT / "results" / f"{job}.json").exists():
+            if complete(job, args):
                 (d / "state").write_text("done\n")
                 say(f"{job}: already done, skipped")
                 continue
@@ -100,7 +110,7 @@ def main():
             (d / "state").write_text("training\n")
             log = open(d / "train.log", "w")
             cmd = [sys.executable, "-u", str(CODE / "train.py"), *args, "--out", str(ROOT / "results")]
-            live[job] = (subprocess.Popen(cmd, cwd=CODE, env=env, stdout=log, stderr=subprocess.STDOUT), log)
+            live[job] = (subprocess.Popen(cmd, cwd=CODE, env=env, stdout=log, stderr=subprocess.STDOUT), log, args)
             say(f"{job}: training ({len(live)} at once)")
         if not live:
             say("queue empty")

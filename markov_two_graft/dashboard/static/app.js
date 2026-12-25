@@ -68,14 +68,14 @@ async function api(path, body, quiet = false) {
 }
 
 // ------------------------------------------------------------------------------------------ tabs
-const TABS = ["pod", "experiment", "runs", "results"];
+const TABS = ["pod", "experiment", "runs", "results", "attention"];
 function showTab(name) {
   for (const t of TABS) {
     $("tab-" + t).setAttribute("aria-selected", String(t === name));
     $("panel-" + t).hidden = t !== name;
   }
   localStorage.setItem("mtg-dashboard-tab", name);
-  if (name === "runs" || name === "results") refresh(true);
+  if (name === "runs" || name === "results" || name === "attention") refresh(true);
   if (name === "experiment") updatePlan();
 }
 TABS.forEach((t) => $("tab-" + t).addEventListener("click", () => showTab(t)));
@@ -176,6 +176,7 @@ function settings() {
   s.offset_mode = document.querySelector('input[name="offset_mode"]:checked').value;
   s.wandb = $("wandb-log").checked;
   s.anchor = $("anchor").checked;
+  s.ckpt = $("ckpt").checked;
   return s;
 }
 function restoreSettings() {
@@ -188,7 +189,10 @@ function restoreSettings() {
   if (r) r.checked = true;
   $("wandb-log").checked = !!s.wandb;
   if (s.anchor !== undefined) $("anchor").checked = !!s.anchor;
+  $("ckpt").checked = !!s.ckpt;
 }
+// a saved model is only uploaded when the run logs to W&B, so asking for one switches the logging on (it can be unticked)
+$("ckpt").addEventListener("change", () => { if ($("ckpt").checked) $("wandb-log").checked = true; });
 
 function runWhat(r) {
   const share = r.arm === "both" || r.arm === "rot";
@@ -234,9 +238,11 @@ function drawPlan() {
   $("plan").innerHTML = lastPlan.runs.map((r) => {
     const j = jobs[r.id];
     let verdict = "will run", skip = false;
-    if (r.saved || (j && j.state === "done")) { verdict = "already run"; skip = true; }
-    else if (j && j.state === "training") { verdict = `training on pod ${j.pod + 1}`; skip = true; }
+    const ran = r.saved || (j && j.state === "done"), measured = r.measured || !!(j && j.attention);
+    if (j && j.state === "training") { verdict = `training on pod ${j.pod + 1}`; skip = true; }
     else if (j && j.state === "queued") { verdict = `queued on pod ${j.pod + 1}`; skip = true; }
+    else if (ran && r.ckpt && !measured) verdict = "trained without a saved model: will train again";
+    else if (ran) { verdict = r.ckpt ? "already run, model saved" : "already run"; skip = true; }
     else if (j && j.state.startsWith("failed")) verdict = "failed before: will run again";
     if (!skip) fresh++;
     const off = runOffsets(r);
@@ -280,7 +286,7 @@ async function refresh(force = false) {
 function schedule() {
   clearTimeout(timer);
   timer = setTimeout(async () => {
-    const visible = !$("panel-runs").hidden || !$("panel-results").hidden || !$("panel-experiment").hidden;
+    const visible = !$("panel-runs").hidden || !$("panel-results").hidden || !$("panel-experiment").hidden || !$("panel-attention").hidden;
     const busy = state && (state.running || Object.values(state.jobs).some((j) => j.state === "training" || j.state === "queued"));
     if (visible && !document.hidden && !$("unlock").open) await refresh(false);
     schedule(busy ? 5000 : 20000);
@@ -288,7 +294,7 @@ function schedule() {
 }
 
 function drawAll() {
-  drawSlots(); drawPodState(); drawRuns(); drawResults();
+  drawSlots(); drawPodState(); drawRuns(); drawResults(); drawAttention();
   if (!$("panel-experiment").hidden) drawPlan();
 }
 
@@ -316,7 +322,7 @@ function drawRuns() {
     let prog = "";
     if (j.state === "training") prog = `<progress max="${j.steps}" value="${j.step || 0}"></progress> ${j.step ? `step ${fmt(j.step)} of ${fmt(j.steps)}` : "starting (data generation, compile)"}`;
     else if (j.state === "done" && j.final?.offset_0) prog = `accuracy ${j.final.offset_0.acc.toFixed(2)} at offset 0`
-      + (j.final.offset_heldout ? `, ${j.final.offset_heldout.acc.toFixed(2)} held-out` : "");
+      + (j.final.offset_heldout ? `, ${j.final.offset_heldout.acc.toFixed(2)} held-out` : "") + (j.attention ? " · model saved" : "");
     else if (j.state.startsWith("failed")) prog = esc(j.error || "");
     return `<tr><td>Pod ${j.pod + 1}</td><td>${esc(id)}</td><td>${esc(runWhat({ ...m, offset_p: m.offset_p }))}</td><td><span class="state ${cls}">${esc(j.state)}</span></td><td>${prog}</td></tr>`;
   }).join("");
@@ -524,6 +530,108 @@ function drawResults() {
 $("group").addEventListener("change", () => { localStorage.setItem("mtg-dashboard-group", $("group").value); drawResults(); });
 $("arm").addEventListener("change", drawResults);
 matchMedia("(prefers-color-scheme: dark)").addEventListener("change", drawResults);
+
+// ------------------------------------------------------------------------------------------ Attention tab
+// One table per run: heads down, answers across, each cell the attention that head gives the correct marked token
+// from the position that predicts that answer.  Cell colour is one hue from the surface (0) to full (1).
+const ROLE_NAMES = {
+  correct: "Correct marked token", prev_mark: "Marked token of the previous answer", next_mark: "Marked token of the next answer",
+  other_marks: "Other marked tokens", self: "The position itself", sep: "Separator |", answers: "Earlier answer tokens",
+  recent: "Last Markov tokens", markov: "Other Markov tokens",
+};
+const attCache = new Map(), attHead = new Map();     // run id -> attention file (or a Promise of it); run id -> "layer,head"
+function attData(id) {
+  if (!attCache.has(id)) {
+    attCache.set(id, request(`/api/attention?id=${encodeURIComponent(id)}`).then((d) => { attCache.set(id, d); drawAttention(); return d; })
+      .catch((e) => { attCache.set(id, { error: e.message }); drawAttention(); }));
+  }
+  const d = attCache.get(id);
+  return d instanceof Promise ? null : d;
+}
+const heat = (v) => `background:color-mix(in oklab, var(--heat) ${(Math.max(0, Math.min(1, v)) * 100).toFixed(1)}%, var(--surface-2))`;
+const cell = (v, hit, extra = "") => `<td class="heat${v > 0.55 ? " hot" : ""}${v < 0.05 ? " faint" : ""}" style="${heat(v)}"${hit == null ? "" : ` data-hit="${hit}"`}${extra}>${v.toFixed(2)}</td>`;
+
+function attCard(id, cond, measure) {
+  const j = state.jobs[id], d = attData(id), what = runWhat(j.meta);
+  const head = `<figure class="card chart"><header><h3>${esc(what)}</h3></header><p class="sub mono">${esc(id)}</p>`;
+  if (!d) return { html: head + `<p class="pending">Loading…</p></figure>`, hits: [] };
+  const c = d.conds && d.conds[cond];
+  if (d.error || !c) return { html: head + `<p class="pending">${esc(d.error || "This run was not measured at these offsets.")}</p></figure>`, hits: [] };
+  const grid = measure === "top" ? c.top : c.share.correct, nL = grid.length, nH = grid[0].length, J = grid[0][0].length;
+  const hits = [];
+  // the head whose roles are listed underneath: the one picked by a click, else the one that looks at the correct token most
+  let pick = attHead.get(id);
+  if (!pick) {
+    let best = -1;
+    for (let l = 0; l < nL; l++) for (let h = 0; h < nH; h++) { const m = mean(c.share.correct[l][h]); if (m > best) { best = m; pick = `${l},${h}`; } }
+  }
+  const [pl, ph] = pick.split(",").map(Number);
+  const cols = Array.from({ length: J }, (_, a) => `<th class="num">${a + 1}</th>`).join("");
+  let rows = `<tr class="accrow"><th>Answer accuracy</th>${c.acc_by_index.map((v) => `<td class="num">${v.toFixed(2)}</td>`).join("")}</tr>`;
+  for (let l = 0; l < nL; l++) for (let h = 0; h < nH; h++) {
+    rows += `<tr class="headrow${l === pl && h === ph ? " picked" : ""}${h === 0 && l ? " newlayer" : ""}" data-head="${l},${h}" tabindex="0"><th>Layer ${l + 1} · head ${h + 1}</th>`
+      + grid[l][h].map((v, a) => {
+        const rest = d.roles.filter((r) => r !== "correct").map((r) => [r, c.share[r][l][h][a]]).sort((x, y) => y[1] - x[1]).slice(0, 3);
+        hits.push(`<div class="tt-head">Layer ${l + 1} · head ${h + 1}, predicting answer ${a + 1}</div>`
+          + `<div class="tt-row"><b>${c.share.correct[l][h][a].toFixed(3)}</b><span>of its attention is on the correct marked token</span></div>`
+          + `<div class="tt-row"><b>${c.top[l][h][a].toFixed(3)}</b><span>of sequences: the correct token gets the most attention</span></div>`
+          + rest.filter(([, v2]) => v2 >= 0.005).map(([r, v2]) => `<div class="tt-row"><b>${v2.toFixed(3)}</b><span>${esc(roleName(r, d))}</span></div>`).join(""));
+        return cell(v, hits.length - 1);
+      }).join("") + `</tr>`;
+  }
+  const roleRows = d.roles.map((r) => `<tr><th>${esc(roleName(r, d))}</th>${c.share[r][pl][ph].map((v) => cell(v)).join("")}</tr>`).join("");
+  const ck = d.checkpoint || {}, even = 1 / (d.L + 1 + (J - 1) / 2);
+  const where = ck.wandb_artifact ? `Model on W&B: <code>${esc(ck.wandb_artifact)}</code>.`
+    : `Model not uploaded to W&B${ck.wandb_error ? ` (${esc(ck.wandb_error)})` : ""}; saved where it was trained, at <code>${esc(ck.file || "")}</code>.`;
+  return { hits, html: head
+    + `<p class="sub">${measure === "top" ? "Share of sequences in which the correct marked token gets the head's largest attention weight" : "Mean share of the head's attention that is on the correct marked token"}, from the position that predicts each answer. A head that spread its attention evenly would give any one token about ${even.toFixed(3)}.</p>`
+    + `<div class="tablewrap heatwrap"><table class="heatmap"><thead><tr><th>Answer</th>${cols}</tr></thead><tbody>${rows}</tbody></table></div>`
+    + `<p class="panel">Layer ${pl + 1} · head ${ph + 1}: where its attention goes</p><p class="sub">Mean share by kind of token; each column adds to 1. Click a head above to list another.</p>`
+    + `<div class="tablewrap heatwrap"><table class="heatmap roles"><thead><tr><th>Answer</th>${cols}</tr></thead><tbody>${roleRows}</tbody></table></div>`
+    + `<p class="sub">${fmt(d.n_seq)} sequences. ${where}</p></figure>` };
+}
+function roleName(r, d) {
+  if (r === "recent") return `Last ${d.k} Markov tokens`;
+  if (r === "self") return "The position itself (| or the previous answer)";
+  return ROLE_NAMES[r] || r;
+}
+
+function drawAttention() {
+  if (!state) return;
+  const runs = Object.entries(state.jobs).filter(([, j]) => j.attention)
+    .sort((a, b) => a[1].group.localeCompare(b[1].group) || a[1].meta.arm.localeCompare(b[1].meta.arm) || a[1].meta.offset_p - b[1].meta.offset_p || a[1].meta.seed - b[1].meta.seed);
+  $("att-empty").hidden = runs.length > 0;
+  $("att-charts").hidden = runs.length === 0;
+  document.querySelector("#panel-attention .filters").hidden = runs.length === 0;
+  if (!runs.length) return;
+  const ids = runs.map(([id]) => id);
+  const label = ([id, j]) => `${runWhat(j.meta)} · ${j.meta.steps.toLocaleString("en-US")} steps` + (j.meta.offset_p > 0 ? ` · offsets 1 to ${fmt(j.meta.offset_max)}` : "");
+  const fill = (el, first, keep) => { el.innerHTML = first + runs.map((r) => `<option value="${esc(r[0])}"${r[0] === keep ? " selected" : ""}>${esc(label(r))}</option>`).join(""); };
+  const run = ids.includes($("att-run").value) ? $("att-run").value : (ids.includes(localStorage.getItem("mtg-dashboard-att-run")) ? localStorage.getItem("mtg-dashboard-att-run") : ids[0]);
+  fill($("att-run"), "", run);
+  const other = ids.includes($("att-other").value) && $("att-other").value !== run ? $("att-other").value : "";
+  fill($("att-other"), `<option value="">Nothing</option>`, other);
+  const shown = [run, other].filter(Boolean);
+  const conds = CONDS.filter(([c]) => shown.some((id) => state.jobs[id].attention.conds.includes(c)));
+  const cond = conds.some(([c]) => c === $("att-cond").value) ? $("att-cond").value : conds[0][0];
+  $("att-cond").innerHTML = conds.map(([c, l]) => `<option value="${c}"${c === cond ? " selected" : ""}>${l}</option>`).join("");
+  const cards = shown.map((id) => attCard(id, cond, $("att-measure").value));
+  $("att-charts").className = "charts" + (shown.length === 1 ? " one" : "");
+  $("att-charts").innerHTML = cards.map((c) => c.html).join("");
+  $("att-charts").querySelectorAll("figure").forEach((fig, i) => {
+    fig.querySelectorAll("td[data-hit]").forEach((el) => {
+      el.addEventListener("mousemove", (ev) => tip(ev, cards[i].hits[+el.dataset.hit]));
+      el.addEventListener("mouseleave", (ev) => tip(ev, ""));
+    });
+    fig.querySelectorAll("tr.headrow").forEach((tr) => {
+      const choose = () => { attHead.set(shown[i], tr.dataset.head); tip(null, ""); drawAttention(); };
+      tr.addEventListener("click", choose);
+      tr.addEventListener("keydown", (ev) => { if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); choose(); } });
+    });
+  });
+}
+$("att-run").addEventListener("change", () => { localStorage.setItem("mtg-dashboard-att-run", $("att-run").value); drawAttention(); });
+["att-other", "att-cond", "att-measure"].forEach((id) => $(id).addEventListener("change", drawAttention));
 
 // ------------------------------------------------------------------------------------------ start
 (async function start() {

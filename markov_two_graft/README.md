@@ -74,6 +74,19 @@ Training data is generated up front and held on the GPU at about 90 bytes per se
 
 Defaults are unchanged: `python train.py` with no new options reproduces the first sweep's runs (checked on CPU to 2e-7 in every final metric).
 
+## Saving the model and measuring attention
+
+- `--save-ckpt`: at the end of the run, save the model to `checkpoints/<name>.pt` (weights and the run's settings) and write `attention/<name>.json`. With W&B on, the checkpoint is also logged to the run as the artifact `model-<name>` (type `model`). Both folders sit next to `--out`; `checkpoints/` is git-ignored.
+- A run whose results file exists is skipped as before, unless `--save-ckpt` is given and its checkpoint or attention file is missing: then it is trained again. The run name does not change, and the results file is rewritten from the new model.
+- `attention.py` holds the measurement. For every head and every answer, from the input position that predicts that answer (the separator for the first answer, the previous answer token after that), over fresh sequences of each evaluation condition:
+  - `share`: mean attention weight by role of token. The roles partition what the position can see, so one head's shares at one answer add to 1: `correct` (the marked token holding this answer's addend), `prev_mark`, `next_mark`, `other_marks`, `self`, `sep`, `answers` (earlier answer tokens), `recent` (the last k Markov tokens), `markov` (the rest).
+  - `top`: how often the head's largest weight is on the correct marked token.
+  - `acc_by_index`: answer accuracy per answer, on the same sequences.
+- The model computes attention with `F.scaled_dot_product_attention`, which does not return the weights, so `attention.py` repeats the forward pass with the softmax written out and records how far its logits are from the model's own (`max_logit_diff`; 3e-5 or less in the CPU checks).
+- To measure again from a saved model: `python attention.py --ckpt checkpoints/<name>.pt`, or `--artifact <entity>/markov-two-graft/model-<name>:latest` to fetch it from W&B first.
+
+CPU check (size s, k = 2, L = 32, four answers, anchor, offsets 1 to 100,000, 5,000 steps, one seed each): the run with a 50% offset share reached accuracy 1.00 in all four offset conditions and the run with 0% reached 1.00 at offset 0 and 0.13 to 0.18 elsewhere. In both, a few heads put 0.4 to 0.5 of their attention on the correct marked token at offset 0. At held-out offsets the 50% model's heads kept doing so and the 0% model's fell to 0.00 to 0.06 (an even spread is 0.03).
+
 ## Run
 
     python train.py --k 5 --arm both --offset-p 0.1
